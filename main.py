@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 import requests
-from flask import Flask
+from flask import Flask, Response
 from threading import Thread
 from playwright.async_api import async_playwright
 from playwright_stealth import stealth_async
@@ -14,7 +14,7 @@ app = Flask(__name__)
 
 @app.route('/')
 def home():
-    return "OK", 200
+    return Response("OK", mimetype="text/plain", status=200)
 
 def run_flask():
     app.run(host="0.0.0.0", port=PORT)
@@ -22,30 +22,60 @@ def run_flask():
 def send_to_worker(data):
     try:
         res = requests.post(WORKER_URL, json=data, timeout=5)
-        print(f"🚀 Запрос в воркер отправлен! Статус: {res.status_code}", flush=True)
+        print(f"🚀 [ВОРКЕР] Отправлено! Код: {res.status_code}", flush=True)
     except Exception as e:
-        print(f"⚠️ Ошибка отправки в воркер: {e}", flush=True)
+        print(f"⚠️ Ошибка отправки: {e}", flush=True)
 
 def handle_frame(payload):
     try:
         if isinstance(payload, bytes):
             payload = payload.decode('utf-8', errors='ignore')
 
-        if '"chat.rain"' in payload or '"chat.rain.finished"' in payload:
+        if "chat.rain" in payload:
+            # Игнорируем спам нажатий "войти" от игроков
+            if "chat.rain.userCount" in payload:
+                return
+
             data = json.loads(payload)
             event_type = data.get("a", [None])[0]
 
-            if event_type in ["chat.rain", "chat.rain.finished"]:
-                print(f"🌧 [СОБЫТИЕ РЕЙНА] {event_type} -> Шлем в Cloudflare!", flush=True)
+            if event_type and event_type.startswith("chat.rain"):
+                print(f"🌧 [WS РЕЙН]: {event_type} -> {payload[:140]}", flush=True)
                 Thread(target=send_to_worker, args=(data,), daemon=True).start()
     except Exception:
         pass
+
+async def filter_traffic(route):
+    req = route.request
+    url = req.url.lower()
+
+    # 1. Блокируем медиа (звуки рейна .webm, видео .mp4)
+    if req.resource_type in ["media"]:
+        await route.abort()
+        return
+
+    # 2. Блокируем чат поддержки Intercom и сторонние трекеры
+    if any(bad in url for bad in ["intercom", "sentry", "datadog", "analytics"]):
+        await route.abort()
+        return
+
+    # 3. Блокируем ВСЕ PNG, WEBP, JPG, GIF (скины оружия, кейсы, аватарки сайта)
+    is_image = req.resource_type == "image" or any(ext in url for ext in [".png", ".webp", ".jpg", ".jpeg", ".gif"])
+    if is_image:
+        # Не трогаем капчу Cloudflare, если ей нужен чекбокс или иконка
+        if "cloudflare" in url or "challenges" in url:
+            await route.continue_()
+        else:
+            await route.abort()
+        return
+
+    await route.continue_()
 
 async def sniffer():
     while True:
         browser = None
         try:
-            print("🚀 Запуск Stealth-браузера...", flush=True)
+            print("🚀 Запуск оптимизированного Chromium (PNG/WEBP заблокированы)...", flush=True)
             async with async_playwright() as p:
                 browser = await p.chromium.launch(
                     headless=True,
@@ -53,7 +83,10 @@ async def sniffer():
                         "--no-sandbox",
                         "--disable-setuid-sandbox",
                         "--disable-dev-shm-usage",
-                        "--disable-blink-features=AutomationControlled"
+                        "--disable-gpu",
+                        "--mute-audio",
+                        "--no-default-browser-check",
+                        "--disable-background-timer-throttling"
                     ]
                 )
                 context = await browser.new_context(
@@ -61,35 +94,53 @@ async def sniffer():
                     viewport={"width": 1280, "height": 720}
                 )
                 page = await context.new_page()
-                
-                # Включаем скрытие автоматизации
                 await stealth_async(page)
+                await page.route("**/*", filter_traffic)
+
+                ws_connected = False
 
                 def on_web_socket(ws):
-                    print(f"📡 WebSocket подключен: {ws.url}", flush=True)
-                    ws.on("framereceived", handle_frame)
+                    nonlocal ws_connected
+                    if "api.bandit.camp" in ws.url:
+                        print(f"📡 WebSocket подключен: {ws.url}", flush=True)
+                        ws_connected = True
+                        ws.on("framereceived", handle_frame)
+
+                        def on_close():
+                            nonlocal ws_connected
+                            print("⚠️ WebSocket разорван!", flush=True)
+                            ws_connected = False
+
+                        ws.on("close", on_close)
 
                 page.on("websocket", on_web_socket)
 
                 print("🌐 Открываем bandit.camp...", flush=True)
                 await page.goto("https://bandit.camp/", timeout=90000)
 
-                # Ждем прохождения проверки Cloudflare, пока заголовок не станет нормальным
-                for _ in range(30):
+                for _ in range(25):
                     title = await page.title()
-                    print(f"📄 Текущий заголовок: '{title}'", flush=True)
+                    print(f"📄 Заголовок: '{title}'", flush=True)
                     if "Just a moment" not in title and title != "":
-                        print("🎉 Защита пройдена, сайт успешно загрузился!", flush=True)
+                        print("🎉 Защита пройдена!", flush=True)
                         break
                     await asyncio.sleep(2)
 
-                # Бесконечный цикл поддержания страницы
+                no_ws_ticks = 0
                 while True:
-                    await asyncio.sleep(30)
+                    await asyncio.sleep(15)
+                    if not ws_connected:
+                        no_ws_ticks += 1
+                        if no_ws_ticks >= 3:
+                            print("🔄 Сокет не активен 45с. Перезапуск страницы...", flush=True)
+                            break
+                    else:
+                        no_ws_ticks = 0
+
                     await page.evaluate("1 + 1")
 
         except Exception as e:
-            print(f"⚠️ Ошибка: {e}. Перезапуск через 10 сек...", flush=True)
+            print(f"⚠️ Ошибка: {e}. Рестарт через 10 сек...", flush=True)
             await asyncio.sleep(10)
         finally:
             if browser:
