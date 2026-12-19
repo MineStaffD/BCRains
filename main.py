@@ -16,10 +16,6 @@ PORT = int(os.environ.get("PORT", 10000))
 WORKER_URL = os.environ.get("WORKER_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
 TARGET_URL = "https://bandit.camp"
 
-# Ключевые слова, подтверждающие, что сайт полностью загрузился
-PAGE_MARKERS = ["5k race", "xmas", "race", "battles", "roulette", "chat", "leaderboard"]
-
-# Глобальные переменные состояния
 last_internal_health_check = time.time()
 cleanup_after_rain_at = None
 
@@ -36,13 +32,12 @@ def run_flask():
     app.run(host="0.0.0.0", port=PORT)
 
 def watchdog_monitor():
-    """Перезапуск контейнера, если цикл завис > 150 секунд"""
     global last_internal_health_check
     while True:
         time.sleep(10)
         elapsed = time.time() - last_internal_health_check
         if elapsed > 150:
-            print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Принудительный перезапуск...")
+            print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Перезапуск контейнера...")
             os._exit(1)
 
 # ================= ОТПРАВКА ВОРКЕРУ =================
@@ -65,14 +60,15 @@ def send_to_worker_sync(payload_data):
 
 # ================= ФИЛЬТРАЦИЯ ТРАФИКА =================
 async def route_filter(route):
-    """Экономия памяти: блокируем тяжелые ресурсы, не затрагивая Cloudflare"""
     req = route.request
     url_lower = req.url.lower()
 
+    # Обязательно пропускаем служебные запросы Cloudflare
     if any(k in url_lower for k in ["cloudflare", "challenges", "turnstile", "cdn-cgi"]):
         await route.continue_()
         return
 
+    # Отсекаем всё тяжелое ради удержания ОЗУ < 512 МБ
     if req.resource_type in ["image", "media", "font"]:
         await route.abort()
     else:
@@ -86,6 +82,7 @@ async def run_session():
     session_start_time = time.time()
     cleanup_after_rain_at = None
     last_internal_health_check = time.time()
+    ws_connected_event = asyncio.Event()
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -95,7 +92,16 @@ async def run_session():
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
-                "--disable-blink-features=AutomationControlled",
+                "--disable-webgl",
+                "--disable-3d-apis",
+                "--mute-audio",
+                "--no-first-run",
+                "--disable-background-networking",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-translate",
+                "--js-flags=--max-old-space-size=128",
                 "--window-size=1280,720"
             ]
         )
@@ -110,12 +116,28 @@ async def run_session():
         await stealth_async(page)
         page.set_default_timeout(25000)
 
+        # ⚡ УСКОРЕНИЕ CPU: отключаем все CSS-анимации и переходы
+        await page.add_init_script("""
+            const disableAnimations = () => {
+                const style = document.createElement('style');
+                style.textContent = `
+                    *, *::before, *::after {
+                        animation: none !important;
+                        transition: none !important;
+                    }
+                `;
+                document.head && document.head.appendChild(style);
+            };
+            window.addEventListener('DOMContentLoaded', disableAnimations);
+        """)
+
         await page.route("**/*", route_filter)
 
         # Перехват WebSocket
         def on_websocket(ws):
             if "bandit.camp" in ws.url:
                 print(f"📡 WebSocket подключен: {ws.url}")
+                ws_connected_event.set()  # Сигнал: сайт готов, сокет на связи!
 
                 def on_frame(payload):
                     global cleanup_after_rain_at, last_internal_health_check
@@ -178,61 +200,63 @@ async def run_session():
             await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
             if "Timeout" in str(e):
-                print("⚠️ Таймаут page.goto, продолжаем проверку контента в цикле...")
+                print("⚠️ Таймаут page.goto, продолжаем...")
             else:
                 raise e
 
-        # ================= ПРОВЕРКА ПОСТОЯННОГО КОНТЕНТА САЙТА =================
-        site_loaded = False
-        print("🔍 Ожидаем появление интерфейса сайта (поиск слов: 5K Race, XMAS, Battles)...")
+        # ================= БЫСТРЫЙ ВХОД =================
+        print("🔍 Ожидание входа (WebSocket или снятие Cloudflare)...")
 
-        for attempt in range(1, 61):
+        for attempt in range(1, 41):
             last_internal_health_check = time.time()
+
+            # 1. Если WebSocket уже пойман — вход 100% успешен, мгновенно выходим из ожидания
+            if ws_connected_event.is_set():
+                print(f"⚡ Вход подтвержден по открытому WebSocket! (на попытке {attempt})")
+                break
+
             try:
-                # 1. Извлекаем видимый текст страницы
-                body_text = await page.evaluate("() => document.body ? document.body.innerText.toLowerCase() : ''")
-
-                # 2. Ищем совпадения ключевых слов
-                matched_marker = next((m for m in PAGE_MARKERS if m in body_text), None)
-
-                if matched_marker:
-                    print(f"✅ Вход подтвержден! Найден ключевой маркер интерфейса: '{matched_marker.upper()}' (попытка {attempt})")
-                    site_loaded = True
-                    break
-
-                # 3. Если контента нет, проверяем наличие Cloudflare
                 title = await page.title()
-                if "Just a moment" in title or "Cloudflare" in title:
-                    print(f"📄 [{attempt}/60] Висит Cloudflare ('{title}'). Пробуем найти чекбокс...")
-                    
-                    # Попытка клика по чекбоксу Turnstile
+                
+                # 2. Если заголовок сменился с Cloudflare на сам сайт — сокет откроется через мгновение
+                if "Just a moment" not in title and "Cloudflare" not in title and "bandit" in title.lower():
+                    print(f"✅ Страница сайта открыта ('{title}'). Ожидаем сокет...")
                     try:
-                        for frame in page.frames:
-                            if "challenges.cloudflare.com" in frame.url or "turnstile" in frame.url:
-                                checkbox = await frame.query_selector("input[type=checkbox], #challenge-stage, .ctp-checkbox-label")
-                                if checkbox and await checkbox.is_visible():
-                                    print("👆 Кликаем по чекбоксу Turnstile...")
-                                    await checkbox.click()
-                                    break
-                    except Exception:
+                        # Ждем сокет максимум 10 секунд
+                        await asyncio.wait_for(ws_connected_event.wait(), timeout=10)
+                        print("⚡ WebSocket успешно активен!")
+                        break
+                    except asyncio.TimeoutError:
                         pass
-                else:
-                    print(f"📄 [{attempt}/60] Заголовок: '{title}'. Ждем отрисовку DOM...")
 
+                # 3. Если еще висит Cloudflare — пробуем нажать Turnstile
+                if "Just a moment" in title or "Cloudflare" in title:
+                    print(f"📄 [{attempt}/40] Cloudflare активен. Проверяем наличие Turnstile...")
+                    for ifr in page.frames:
+                        if "challenges.cloudflare.com" in ifr.url or "turnstile" in ifr.url:
+                            # Пробуем быстро кликнуть по центру фрейма
+                            el = await page.query_selector("iframe[src*='challenges.cloudflare.com']")
+                            if el:
+                                box = await el.bounding_box()
+                                if box and box["width"] > 50:
+                                    print("👆 Клик по координатам чекбокса Turnstile...")
+                                    await page.mouse.click(box["x"] + 28, box["y"] + (box["height"] / 2))
+                                    break
             except Exception:
                 pass
 
             await asyncio.sleep(2)
 
-        if not site_loaded:
-            raise RuntimeError("Таймаут: маркеры сайта (5K Race / XMAS) не найдены за 120 секунд.")
+        if not ws_connected_event.is_set():
+            raise RuntimeError("Таймаут: WebSocket не подключился за отведенное время.")
+
+        print("🎯 Сниффер полностью готов и слушает чат 24/7.")
 
         # ================= ОСНОВНОЙ РАБОЧИЙ ЦИКЛ =================
         while True:
             await asyncio.sleep(30)
             last_internal_health_check = time.time()
 
-            # Проверка отзывчивости JS-движка
             try:
                 res = await asyncio.wait_for(page.evaluate("1 + 1"), timeout=15)
                 if res != 2:
@@ -243,10 +267,10 @@ async def run_session():
 
             # Окно тишины (2.5 мин после рейна)
             if cleanup_after_rain_at and time.time() >= cleanup_after_rain_at:
-                print("✨ Наступило окно тишины (2.5 мин после рейна). Очистка ОЗУ...")
+                print("✨ Окно тишины (2.5 мин после рейна). Плановый перезапуск ОЗУ...")
                 break
 
-            # Защита от деградации ОЗУ (каждые 2.5 часа)
+            # Защита от деградации памяти
             if time.time() - session_start_time > 9000:
                 print("⏰ Достигнут лимит 9000с. Плановый перезапуск...")
                 break
