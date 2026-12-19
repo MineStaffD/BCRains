@@ -9,6 +9,7 @@ import threading
 import urllib.request
 from flask import Flask
 from playwright.async_api import async_playwright
+from playwright_stealth import stealth_async
 
 # ================= КОНФИГУРАЦИЯ =================
 PORT = int(os.environ.get("PORT", 10000))
@@ -32,13 +33,13 @@ def run_flask():
     app.run(host="0.0.0.0", port=PORT)
 
 def watchdog_monitor():
-    """Следит за зависанием процесса: если движок не подает признаков жизни > 150с — перезапуск"""
+    """Перезапуск контейнера, если цикл завис > 150 секунд"""
     global last_internal_health_check
     while True:
         time.sleep(10)
         elapsed = time.time() - last_internal_health_check
         if elapsed > 150:
-            print(f"🚨 [WATCHDOG] Движок не отвечал {int(elapsed)}с (>150с). Принудительный перезапуск контейнера...")
+            print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Перезапуск контейнера...")
             os._exit(1)
 
 # ================= ОТПРАВКА ВОРКЕРУ =================
@@ -59,23 +60,24 @@ def send_to_worker_sync(payload_data):
     except Exception as err:
         print(f"❌ [ВОРКЕР] Ошибка отправки: {err}")
 
-# ================= СЕССИЯ PLAYWRIGHT =================
+# ================= ФИЛЬТРАЦИЯ ТРАФИКА =================
 async def route_filter(route):
-    """Экономия ОЗУ (<512 МБ): блокируем тяжелые ресурсы, но сохраняем Cloudflare"""
+    """Экономим память, но оставляем все ресурсы Cloudflare в целости"""
     req = route.request
     url_lower = req.url.lower()
 
-    # Обязательно пропускаем все проверки Cloudflare
-    if "cloudflare" in url_lower or "challenges" in url_lower or "turnstile" in url_lower:
+    # Обязательно пропускаем всё, что связано с проверкой Cloudflare
+    if any(k in url_lower for k in ["cloudflare", "challenges", "turnstile", "cdn-cgi"]):
         await route.continue_()
         return
 
-    # Блокируем картинки, медиа и шрифты сайта
+    # Блокируем тяжёлые ресурсы сайта для экономии ОЗУ (<512 МБ)
     if req.resource_type in ["image", "media", "font"]:
         await route.abort()
     else:
         await route.continue_()
 
+# ================= СЕССИЯ PLAYWRIGHT =================
 async def run_session():
     global last_internal_health_check, cleanup_after_rain_at
 
@@ -93,16 +95,19 @@ async def run_session():
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
                 "--disable-blink-features=AutomationControlled",
+                "--window-size=1280,720"
             ]
         )
         
         context = await browser.new_context(
             viewport={"width": 1280, "height": 720},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            locale="en-US"
         )
         
         page = await context.new_page()
-        # Лимит на внутренние операции страницы
+        # Включаем маскировку Stealth
+        await stealth_async(page)
         page.set_default_timeout(25000)
 
         # Подключаем фильтр трафика
@@ -120,10 +125,8 @@ async def run_session():
                     if not isinstance(payload, str):
                         return
 
-                    # SockJS сообщения: начинаются с a[...] или содержат {"a": [...]}
                     if payload.startswith("a[") or 'chat.rain' in payload:
                         try:
-                            # Извлекаем вложенный массив
                             items = []
                             if payload.startswith("a["):
                                 items = json.loads(payload[1:])
@@ -141,36 +144,27 @@ async def run_session():
                                         continue
 
                                 event_name = None
-                                event_payload = None
-
                                 if isinstance(parsed, list) and len(parsed) >= 2:
                                     event_name = parsed[0]
-                                    event_payload = parsed[1]
                                 elif isinstance(parsed, dict) and "a" in parsed and len(parsed["a"]) >= 2:
                                     event_name = parsed["a"][0]
-                                    event_payload = parsed["a"][1]
 
                                 if not event_name or not str(event_name).startswith("chat.rain"):
                                     continue
 
-                                # Игнорируем спам счетчика
                                 if event_name == "chat.rain.userCount":
                                     continue
 
-                                # Логируем событие
                                 print(f"🌧 [WS РЕЙН]: {event_name} -> {json.dumps(parsed, ensure_ascii=False)}")
 
-                                # Управление окном перезапуска
                                 if event_name == "chat.rain.finished":
                                     cleanup_after_rain_at = time.time() + 150
                                     print("⏳ Рейн окончен. Плановый перезапуск ОЗУ назначен через 150 секунд.")
                                 elif event_name == "chat.rain":
                                     cleanup_after_rain_at = None
 
-                                # Отправка воркеру в фоновом потоке без задержек основного цикла
                                 data_to_send = parsed if isinstance(parsed, dict) else {"a": parsed}
                                 asyncio.create_task(asyncio.to_thread(send_to_worker_sync, data_to_send))
-
                         except Exception:
                             pass
 
@@ -181,27 +175,37 @@ async def run_session():
         print(f"🌐 Открываем {TARGET_URL}...")
         last_internal_health_check = time.time()
 
-        # КЛЮЧЕВОЙ МОМЕНТ: ждем только каркас DOM, не ждем зависающий window.onload
         try:
             await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
             if "Timeout" in str(e):
-                print("⚠️ Таймаут перехода page.goto, но страница продолжает работу в фоне. Продолжаем...")
+                print("⚠️ Таймаут page.goto, продолжаем в фоне...")
             else:
                 raise e
 
-        last_internal_health_check = time.time()
-
-        # Ожидание снятия заглушки Cloudflare (если она появилась)
-        for attempt in range(1, 35):
+        # Прохождение Cloudflare (до 40 попыток с автокликом по Turnstile)
+        for attempt in range(1, 41):
             last_internal_health_check = time.time()
             try:
                 title = await page.title()
                 if "Just a moment" in title or "Cloudflare" in title:
-                    print(f"📄 Заголовок ({attempt}/35): '{title}'")
+                    print(f"📄 Заголовок ({attempt}/40): '{title}'")
+
+                    # Поиск и клик по чекбоксу Cloudflare Turnstile внутри фреймов
+                    try:
+                        for frame in page.frames:
+                            if "challenges.cloudflare.com" in frame.url or "turnstile" in frame.url:
+                                checkbox = await frame.query_selector("input[type=checkbox], #challenge-stage, .ctp-checkbox-label")
+                                if checkbox and await checkbox.is_visible():
+                                    print("👆 Обнаружен чекбокс Turnstile! Выполняем клик...")
+                                    await checkbox.click()
+                                    break
+                    except Exception:
+                        pass
+
                     await asyncio.sleep(2)
                 else:
-                    print(f"✅ Успешный вход! Заголовок: '{title}'")
+                    print(f"✅ Вход выполнен! Заголовок: '{title}'")
                     break
             except Exception:
                 await asyncio.sleep(2)
@@ -211,23 +215,23 @@ async def run_session():
             await asyncio.sleep(30)
             last_internal_health_check = time.time()
 
-            # Проверка отзывчивости JS-движка (V8)
+            # Проверка отзывчивости JS-движка
             try:
                 res = await asyncio.wait_for(page.evaluate("1 + 1"), timeout=15)
                 if res != 2:
-                    raise RuntimeError("JS V8 engine check failed")
+                    raise RuntimeError("JS V8 check failed")
             except Exception as e:
-                print(f"⚠️ Ошибка внутренней проверки движка: {e}")
+                print(f"⚠️ Ошибка проверки движка: {e}")
                 raise e
 
-            # Проверка окна тишины (2.5 минуты после рейна)
+            # Перезапуск в тихий период после рейна
             if cleanup_after_rain_at and time.time() >= cleanup_after_rain_at:
-                print("✨ Наступило окно тишины (2.5 мин после рейна). Плановый перезапуск для очистки ОЗУ...")
+                print("✨ Наступило окно тишины (2.5 мин после рейна). Очистка ОЗУ...")
                 break
 
-            # Защита от долгосрочных утечек ОЗУ (каждые 2.5 часа)
+            # Защита от долгосрочной деградации ОЗУ (каждые 2.5 часа)
             if time.time() - session_start_time > 9000:
-                print("⏰ Достигнут лимит 9000с непрерывной работы. Плановый перезапуск...")
+                print("⏰ Достигнут лимит 9000с. Плановый перезапуск...")
                 break
 
         await context.close()
@@ -235,13 +239,8 @@ async def run_session():
 
 # ================= ТОЧКА ВХОДА =================
 async def main():
-    # Запуск Flask
-    flask_th = threading.Thread(target=run_flask, daemon=True)
-    flask_th.start()
-
-    # Запуск Watchdog
-    wd_th = threading.Thread(target=watchdog_monitor, daemon=True)
-    wd_th.start()
+    threading.Thread(target=run_flask, daemon=True).start()
+    threading.Thread(target=watchdog_monitor, daemon=True).start()
 
     while True:
         try:
