@@ -13,10 +13,25 @@ WORKER_URL = "https://mybcbot.minestaffd.workers.dev/ws-event"
 PORT = int(os.environ.get("PORT", 10000))
 
 app = Flask(__name__)
-frame_counter = 0  # Счетчик входящих пакетов для контроля связи
+
+# Метки времени внутреннего состояния (НЕ зависят от сайта)
+startup_time = time.time()
+last_internal_health_check = time.time()
+cleanup_after_rain_at = None  # Таймер отложенного сброса памяти
 
 @app.route('/')
 def home():
+    """Эндпоинт для cron-job.org и контроля здоровья Render"""
+    global last_internal_health_check, startup_time
+    now = time.time()
+
+    # Даем 3 минуты на первый запуск и прохождение Cloudflare
+    if now - startup_time > 180:
+        # Если внутренний движок не отзывался более 45 секунд - вызываем жесткий рестарт
+        if now - last_internal_health_check > 45:
+            print("🚨 [WATCHDOG] Внутренний движок Chromium завис! Принудительный перезапуск контейнера...", flush=True)
+            os._exit(1)
+
     return Response("OK", mimetype="text/plain", status=200)
 
 def run_flask():
@@ -30,58 +45,53 @@ def send_to_worker(data):
         print(f"⚠️ Ошибка отправки: {e}", flush=True)
 
 def handle_frame(payload):
-    global frame_counter
-    frame_counter += 1
+    global cleanup_after_rain_at
 
     try:
         if isinstance(payload, bytes):
             payload = payload.decode('utf-8', errors='ignore')
 
-        # Интересуют ТОЛЬКО события рейна
         if "chat.rain" in payload:
-            # Спам кликов вошедших юзеров скипаем
+            # Игнорируем спам счетчика игроков
             if "chat.rain.userCount" in payload:
                 return
 
-            print(f"🌧 [ОБНАРУЖЕН РЕЙН В СОКЕТЕ]: {payload[:200]}", flush=True)
-
-            clean_payload = payload
-            # Распаковка, если фрейм пришел в SockJS-обертке вида a["{...}"]
-            if clean_payload.startswith('a["') and clean_payload.endswith('"]'):
+            clean = payload
+            if clean.startswith('a["') and clean.endswith('"]'):
                 try:
-                    inner_arr = json.loads(clean_payload[1:])
-                    clean_payload = inner_arr[0]
+                    clean = json.loads(clean[1:])[0]
                 except Exception:
                     pass
 
-            data = json.loads(clean_payload)
+            data = json.loads(clean)
             event_type = data.get("a", [None])[0] if isinstance(data, dict) else None
 
-            if event_type and event_type.startswith("chat.rain"):
-                print(f"📢 [ПЕРЕСЫЛКА РЕЙНА В ВОРКЕР]: {event_type}", flush=True)
-                Thread(target=send_to_worker, args=(data,), daemon=True).start()
+            if not event_type or not event_type.startswith("chat.rain"):
+                return
+
+            print(f"🌧 [WS РЕЙН]: {event_type} -> {payload[:140]}", flush=True)
+
+            # 1. Отправляем событие в воркер
+            Thread(target=send_to_worker, args=(data,), daemon=True).start()
+
+            # 2. Если рейн ЗАВЕРШИЛСЯ — планируем сброс памяти через 2.5 минуты (150 сек)
+            if event_type == "chat.rain.finished":
+                cleanup_after_rain_at = time.time() + 150
+                print("⏳ Рейн завершился. Плановая очистка памяти и кэша назначена через 2.5 минуты...", flush=True)
 
     except Exception as e:
-        print(f"⚠️ Ошибка разбора фрейма рейна: {e}", flush=True)
+        print(f"⚠️ Ошибка обработки фрейма: {e}", flush=True)
 
 async def filter_traffic(route):
-    req = route.request
-    url = req.url.lower()
+    url = route.request.url.lower()
 
+    # Пропускаем скрипты и проверки Cloudflare
     if any(cf in url for cf in ["cloudflare", "challenges.cloudflare.com", "turnstile"]):
         await route.continue_()
         return
 
-    if req.resource_type in ["media"]:
-        await route.abort()
-        return
-
-    if any(bad in url for bad in ["intercom", "sentry", "datadog", "analytics"]):
-        await route.abort()
-        return
-
-    is_image = req.resource_type == "image" or any(ext in url for ext in [".png", ".webp", ".jpg", ".jpeg", ".gif"])
-    if is_image:
+    # Блокируем медиа, картинки и аналитику сайта
+    if route.request.resource_type in ["media", "image"] or any(bad in url for bad in ["intercom", "sentry", "analytics"]):
         await route.abort()
         return
 
@@ -91,18 +101,17 @@ async def try_solve_turnstile(page):
     try:
         for frame in page.frames:
             if "challenges.cloudflare.com" in frame.url:
-                checkbox = await frame.query_selector("input[type='checkbox'], span.mark")
-                if checkbox:
-                    print("🔍 Обнаружен чекбокс Cloudflare, нажимаем...", flush=True)
-                    await checkbox.click()
+                chk = await frame.query_selector("input[type='checkbox'], span.mark")
+                if chk:
+                    print("🔍 Обнаружен чекбокс Turnstile, кликаем...", flush=True)
+                    await chk.click()
                     return True
     except Exception:
         pass
     return False
 
 async def run_browser_session():
-    global frame_counter
-    frame_counter = 0
+    global last_internal_health_check, cleanup_after_rain_at
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -114,8 +123,6 @@ async def run_browser_session():
                 "--mute-audio",
                 "--no-default-browser-check",
                 "--disable-background-timer-throttling",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-renderer-backgrounding",
                 "--js-flags=--max-old-space-size=160",
                 "--renderer-process-limit=1"
             ]
@@ -129,77 +136,66 @@ async def run_browser_session():
         await stealth_async(page)
         await page.route("**/*", filter_traffic)
 
-        ws_connected = False
-
         def on_web_socket(ws):
-            nonlocal ws_connected
             if "api.bandit.camp" in ws.url:
                 print(f"📡 WebSocket подключен: {ws.url}", flush=True)
-                ws_connected = True
                 ws.on("framereceived", handle_frame)
-
-                def on_close():
-                    nonlocal ws_connected
-                    print("⚠️ WebSocket разорван сайтом!", flush=True)
-                    ws_connected = False
-
-                ws.on("close", on_close)
 
         page.on("websocket", on_web_socket)
 
         print("🌐 Открываем bandit.camp...", flush=True)
         await page.goto("https://bandit.camp/", timeout=90000)
 
+        # Прохождение защиты Cloudflare
         for i in range(30):
             title = await page.title()
             print(f"📄 Заголовок ({i+1}/30): '{title}'", flush=True)
-
             if "Just a moment" not in title and title != "":
                 print("🎉 Защита пройдена!", flush=True)
                 break
-
             if i > 2:
                 await try_solve_turnstile(page)
-
             await asyncio.sleep(2)
 
         session_start = time.time()
-        no_ws_ticks = 0
-        loop_counter = 0
 
-        # Сессия 20 минут со сбросом ОЗУ
-        while time.time() - session_start < 1200:
-            await asyncio.sleep(15)
-            loop_counter += 1
+        # Основной рабочий цикл
+        while True:
+            await asyncio.sleep(10)
 
-            # Каждую минуту выводим статус пульса
-            if loop_counter % 4 == 0:
-                print(f"🟢 [ПУЛЬС] Сокет активен. Входящих пакетов чата: {frame_counter}. Ожидание рейна...", flush=True)
+            # ВНУТРЕННИЙ ТЕСТ: Проверяем, что движок страницы жив (таймаут 4 сек)
+            try:
+                await asyncio.wait_for(page.evaluate("1 + 1"), timeout=4.0)
+                last_internal_health_check = time.time()  # Браузер гарантированно здоров!
+            except Exception:
+                print("⚠️ Движок страницы не ответил на внутренний пинг. Рестарт сессии...", flush=True)
+                break
 
-            if not ws_connected:
-                no_ws_ticks += 1
-                if no_ws_ticks >= 3:
-                    print("🔄 Сокет не активен 45с. Быстрый перезапуск сессии...", flush=True)
-                    break
-            else:
-                no_ws_ticks = 0
+            # УСЛОВИЕ 1: Наступило время плановой очистки после завершения рейна
+            if cleanup_after_rain_at and time.time() > cleanup_after_rain_at:
+                print("🧹 [ПОСЛЕ РЕЙНА] Окно тишины: выполняем плановую очистку памяти...", flush=True)
+                cleanup_after_rain_at = None
+                break
 
-            await page.evaluate("1 + 1")
+            # УСЛОВИЕ 2: Редкая подстраховка (если рейна не было 2.5 часа подряд)
+            if time.time() - session_start > 9000:
+                print("🧹 Профилактическая очистка памяти (2.5 часа без рейнов)...", flush=True)
+                break
 
-        print("🧹 Сброс памяти: плановый перезапуск браузера...", flush=True)
         await context.close()
         await browser.close()
 
 async def sniffer():
     while True:
         try:
-            print("🚀 Старт сессии Chromium...", flush=True)
+            print("🚀 Старт новой сессии Chromium...", flush=True)
             await run_browser_session()
         except Exception as e:
-            print(f"⚠️ Ошибка в сессии: {e}. Перезапуск через 10с...", flush=True)
-            await asyncio.sleep(10)
+            print(f"⚠️ Ошибка сессии: {e}. Перезапуск через 5с...", flush=True)
+            await asyncio.sleep(5)
         finally:
             gc.collect()
+            print("✨ Память процесса очищена.", flush=True)
 
 if __name__ == "__main__":
     Thread(target=run_flask, daemon=True).start()
