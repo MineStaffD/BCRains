@@ -16,6 +16,9 @@ PORT = int(os.environ.get("PORT", 10000))
 WORKER_URL = os.environ.get("WORKER_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
 TARGET_URL = "https://bandit.camp"
 
+# Ключевые слова, подтверждающие, что сайт полностью загрузился
+PAGE_MARKERS = ["5k race", "xmas", "race", "battles", "roulette", "chat", "leaderboard"]
+
 # Глобальные переменные состояния
 last_internal_health_check = time.time()
 cleanup_after_rain_at = None
@@ -39,7 +42,7 @@ def watchdog_monitor():
         time.sleep(10)
         elapsed = time.time() - last_internal_health_check
         if elapsed > 150:
-            print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Перезапуск контейнера...")
+            print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Принудительный перезапуск...")
             os._exit(1)
 
 # ================= ОТПРАВКА ВОРКЕРУ =================
@@ -62,16 +65,14 @@ def send_to_worker_sync(payload_data):
 
 # ================= ФИЛЬТРАЦИЯ ТРАФИКА =================
 async def route_filter(route):
-    """Экономим память, но оставляем все ресурсы Cloudflare в целости"""
+    """Экономия памяти: блокируем тяжелые ресурсы, не затрагивая Cloudflare"""
     req = route.request
     url_lower = req.url.lower()
 
-    # Обязательно пропускаем всё, что связано с проверкой Cloudflare
     if any(k in url_lower for k in ["cloudflare", "challenges", "turnstile", "cdn-cgi"]):
         await route.continue_()
         return
 
-    # Блокируем тяжёлые ресурсы сайта для экономии ОЗУ (<512 МБ)
     if req.resource_type in ["image", "media", "font"]:
         await route.abort()
     else:
@@ -106,11 +107,9 @@ async def run_session():
         )
         
         page = await context.new_page()
-        # Включаем маскировку Stealth
         await stealth_async(page)
         page.set_default_timeout(25000)
 
-        # Подключаем фильтр трафика
         await page.route("**/*", route_filter)
 
         # Перехват WebSocket
@@ -179,38 +178,56 @@ async def run_session():
             await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
             if "Timeout" in str(e):
-                print("⚠️ Таймаут page.goto, продолжаем в фоне...")
+                print("⚠️ Таймаут page.goto, продолжаем проверку контента в цикле...")
             else:
                 raise e
 
-        # Прохождение Cloudflare (до 40 попыток с автокликом по Turnstile)
-        for attempt in range(1, 41):
+        # ================= ПРОВЕРКА ПОСТОЯННОГО КОНТЕНТА САЙТА =================
+        site_loaded = False
+        print("🔍 Ожидаем появление интерфейса сайта (поиск слов: 5K Race, XMAS, Battles)...")
+
+        for attempt in range(1, 61):
             last_internal_health_check = time.time()
             try:
+                # 1. Извлекаем видимый текст страницы
+                body_text = await page.evaluate("() => document.body ? document.body.innerText.toLowerCase() : ''")
+
+                # 2. Ищем совпадения ключевых слов
+                matched_marker = next((m for m in PAGE_MARKERS if m in body_text), None)
+
+                if matched_marker:
+                    print(f"✅ Вход подтвержден! Найден ключевой маркер интерфейса: '{matched_marker.upper()}' (попытка {attempt})")
+                    site_loaded = True
+                    break
+
+                # 3. Если контента нет, проверяем наличие Cloudflare
                 title = await page.title()
                 if "Just a moment" in title or "Cloudflare" in title:
-                    print(f"📄 Заголовок ({attempt}/40): '{title}'")
-
-                    # Поиск и клик по чекбоксу Cloudflare Turnstile внутри фреймов
+                    print(f"📄 [{attempt}/60] Висит Cloudflare ('{title}'). Пробуем найти чекбокс...")
+                    
+                    # Попытка клика по чекбоксу Turnstile
                     try:
                         for frame in page.frames:
                             if "challenges.cloudflare.com" in frame.url or "turnstile" in frame.url:
                                 checkbox = await frame.query_selector("input[type=checkbox], #challenge-stage, .ctp-checkbox-label")
                                 if checkbox and await checkbox.is_visible():
-                                    print("👆 Обнаружен чекбокс Turnstile! Выполняем клик...")
+                                    print("👆 Кликаем по чекбоксу Turnstile...")
                                     await checkbox.click()
                                     break
                     except Exception:
                         pass
-
-                    await asyncio.sleep(2)
                 else:
-                    print(f"✅ Вход выполнен! Заголовок: '{title}'")
-                    break
-            except Exception:
-                await asyncio.sleep(2)
+                    print(f"📄 [{attempt}/60] Заголовок: '{title}'. Ждем отрисовку DOM...")
 
-        # ОСНОВНОЙ РАБОЧИЙ ЦИКЛ
+            except Exception:
+                pass
+
+            await asyncio.sleep(2)
+
+        if not site_loaded:
+            raise RuntimeError("Таймаут: маркеры сайта (5K Race / XMAS) не найдены за 120 секунд.")
+
+        # ================= ОСНОВНОЙ РАБОЧИЙ ЦИКЛ =================
         while True:
             await asyncio.sleep(30)
             last_internal_health_check = time.time()
@@ -224,12 +241,12 @@ async def run_session():
                 print(f"⚠️ Ошибка проверки движка: {e}")
                 raise e
 
-            # Перезапуск в тихий период после рейна
+            # Окно тишины (2.5 мин после рейна)
             if cleanup_after_rain_at and time.time() >= cleanup_after_rain_at:
                 print("✨ Наступило окно тишины (2.5 мин после рейна). Очистка ОЗУ...")
                 break
 
-            # Защита от долгосрочной деградации ОЗУ (каждые 2.5 часа)
+            # Защита от деградации ОЗУ (каждые 2.5 часа)
             if time.time() - session_start_time > 9000:
                 print("⏰ Достигнут лимит 9000с. Плановый перезапуск...")
                 break
