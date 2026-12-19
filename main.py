@@ -13,6 +13,7 @@ WORKER_URL = "https://mybcbot.minestaffd.workers.dev/ws-event"
 PORT = int(os.environ.get("PORT", 10000))
 
 app = Flask(__name__)
+frame_counter = 0  # Счетчик входящих пакетов для контроля связи
 
 @app.route('/')
 def home():
@@ -29,43 +30,56 @@ def send_to_worker(data):
         print(f"⚠️ Ошибка отправки: {e}", flush=True)
 
 def handle_frame(payload):
+    global frame_counter
+    frame_counter += 1
+
     try:
         if isinstance(payload, bytes):
             payload = payload.decode('utf-8', errors='ignore')
 
+        # Интересуют ТОЛЬКО события рейна
         if "chat.rain" in payload:
+            # Спам кликов вошедших юзеров скипаем
             if "chat.rain.userCount" in payload:
                 return
 
-            data = json.loads(payload)
-            event_type = data.get("a", [None])[0]
+            print(f"🌧 [ОБНАРУЖЕН РЕЙН В СОКЕТЕ]: {payload[:200]}", flush=True)
+
+            clean_payload = payload
+            # Распаковка, если фрейм пришел в SockJS-обертке вида a["{...}"]
+            if clean_payload.startswith('a["') and clean_payload.endswith('"]'):
+                try:
+                    inner_arr = json.loads(clean_payload[1:])
+                    clean_payload = inner_arr[0]
+                except Exception:
+                    pass
+
+            data = json.loads(clean_payload)
+            event_type = data.get("a", [None])[0] if isinstance(data, dict) else None
 
             if event_type and event_type.startswith("chat.rain"):
-                print(f"🌧 [WS РЕЙН]: {event_type} -> {payload[:140]}", flush=True)
+                print(f"📢 [ПЕРЕСЫЛКА РЕЙНА В ВОРКЕР]: {event_type}", flush=True)
                 Thread(target=send_to_worker, args=(data,), daemon=True).start()
-    except Exception:
-        pass
+
+    except Exception as e:
+        print(f"⚠️ Ошибка разбора фрейма рейна: {e}", flush=True)
 
 async def filter_traffic(route):
     req = route.request
     url = req.url.lower()
 
-    # 1. Запросы Cloudflare и Turnstile пропускаем ВСЕГДА целиком
     if any(cf in url for cf in ["cloudflare", "challenges.cloudflare.com", "turnstile"]):
         await route.continue_()
         return
 
-    # 2. Блокируем медиа (аудио/видео)
     if req.resource_type in ["media"]:
         await route.abort()
         return
 
-    # 3. Блокируем трекеры и виджеты
     if any(bad in url for bad in ["intercom", "sentry", "datadog", "analytics"]):
         await route.abort()
         return
 
-    # 4. Блокируем тяжелые изображения сайта
     is_image = req.resource_type == "image" or any(ext in url for ext in [".png", ".webp", ".jpg", ".jpeg", ".gif"])
     if is_image:
         await route.abort()
@@ -74,9 +88,7 @@ async def filter_traffic(route):
     await route.continue_()
 
 async def try_solve_turnstile(page):
-    """Поиск интерактивного чекбокса Turnstile и клик по нему"""
     try:
-        # Ищем iframe капчи Cloudflare
         for frame in page.frames:
             if "challenges.cloudflare.com" in frame.url:
                 checkbox = await frame.query_selector("input[type='checkbox'], span.mark")
@@ -89,6 +101,9 @@ async def try_solve_turnstile(page):
     return False
 
 async def run_browser_session():
+    global frame_counter
+    frame_counter = 0
+
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
@@ -99,7 +114,8 @@ async def run_browser_session():
                 "--mute-audio",
                 "--no-default-browser-check",
                 "--disable-background-timer-throttling",
-                # Ограничение памяти V8 оставляем
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
                 "--js-flags=--max-old-space-size=160",
                 "--renderer-process-limit=1"
             ]
@@ -124,7 +140,7 @@ async def run_browser_session():
 
                 def on_close():
                     nonlocal ws_connected
-                    print("⚠️ WebSocket разорван!", flush=True)
+                    print("⚠️ WebSocket разорван сайтом!", flush=True)
                     ws_connected = False
 
                 ws.on("close", on_close)
@@ -134,39 +150,43 @@ async def run_browser_session():
         print("🌐 Открываем bandit.camp...", flush=True)
         await page.goto("https://bandit.camp/", timeout=90000)
 
-        # Ожидание прохождения проверки (до 60 секунд)
         for i in range(30):
             title = await page.title()
             print(f"📄 Заголовок ({i+1}/30): '{title}'", flush=True)
-            
+
             if "Just a moment" not in title and title != "":
                 print("🎉 Защита пройдена!", flush=True)
                 break
 
-            # Если зависло — пробуем найти и кликнуть чекбокс
             if i > 2:
                 await try_solve_turnstile(page)
 
             await asyncio.sleep(2)
 
-        # Сессия работает 20 минут, затем перезапускается для очистки ОЗУ
         session_start = time.time()
         no_ws_ticks = 0
+        loop_counter = 0
 
+        # Сессия 20 минут со сбросом ОЗУ
         while time.time() - session_start < 1200:
             await asyncio.sleep(15)
+            loop_counter += 1
+
+            # Каждую минуту выводим статус пульса
+            if loop_counter % 4 == 0:
+                print(f"🟢 [ПУЛЬС] Сокет активен. Входящих пакетов чата: {frame_counter}. Ожидание рейна...", flush=True)
 
             if not ws_connected:
                 no_ws_ticks += 1
                 if no_ws_ticks >= 3:
-                    print("🔄 Сокет не активен 45с. Перезапуск сессии...", flush=True)
+                    print("🔄 Сокет не активен 45с. Быстрый перезапуск сессии...", flush=True)
                     break
             else:
                 no_ws_ticks = 0
 
             await page.evaluate("1 + 1")
 
-        print("🧹 Сброс памяти: плановый перезапуск сессии...", flush=True)
+        print("🧹 Сброс памяти: плановый перезапуск браузера...", flush=True)
         await context.close()
         await browser.close()
 
@@ -176,7 +196,7 @@ async def sniffer():
             print("🚀 Старт сессии Chromium...", flush=True)
             await run_browser_session()
         except Exception as e:
-            print(f"⚠️ Ошибка сессии: {e}. Перезапуск через 10с...", flush=True)
+            print(f"⚠️ Ошибка в сессии: {e}. Перезапуск через 10с...", flush=True)
             await asyncio.sleep(10)
         finally:
             gc.collect()
