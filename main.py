@@ -16,7 +16,6 @@ from playwright_stealth import stealth_async
 PORT = int(os.environ.get("PORT", 10000))
 WORKER_URL = os.environ.get("WORKER_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
 TARGET_URL = "https://bandit.camp"
-PROFILE_DIR = "/app/chrome_profile"
 
 last_internal_health_check = time.time()
 cleanup_after_rain_at = None
@@ -39,10 +38,10 @@ def watchdog_monitor():
         time.sleep(10)
         elapsed = time.time() - last_internal_health_check
         if elapsed > 150:
-            print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Перезапуск контейнера...")
+            print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Принудительный перезапуск контейнера...")
             os._exit(1)
 
-# ================= ОТПРАВКА ВОРКЕРУ =================
+# ================= МГНОВЕННАЯ ОТПРАВКА ВОРКЕРУ =================
 http_opener = urllib.request.build_opener(urllib.request.HTTPHandler)
 
 def send_to_worker_sync(payload_data):
@@ -65,34 +64,38 @@ def send_to_worker_sync(payload_data):
 
 # ================= ФИЛЬТРАЦИЯ ТРАФИКА =================
 async def route_filter(route):
-    req = route.request
-    url_lower = req.url.lower()
+    try:
+        req = route.request
+        url_lower = req.url.lower()
 
-    if any(k in url_lower for k in ["cloudflare", "challenges", "turnstile", "cdn-cgi"]):
-        await route.continue_()
-        return
+        # Пропускаем служебные запросы Cloudflare
+        if any(k in url_lower for k in ["cloudflare", "challenges", "turnstile", "cdn-cgi"]):
+            await route.continue_()
+            return
 
-    if req.resource_type in ["image", "media", "font"]:
-        await route.abort()
-    else:
-        await route.continue_()
+        # Блокируем картинки, медиа и шрифты сайта для экономии ОЗУ
+        if req.resource_type in ["image", "media", "font"]:
+            await route.abort()
+        else:
+            await route.continue_()
+    except Exception:
+        # Игнорируем ошибки при закрытии страницы
+        pass
 
 # ================= СЕССИЯ PLAYWRIGHT =================
 async def run_session():
     global last_internal_health_check, cleanup_after_rain_at
 
-    print("🚀 Старт сессии Chromium (с постоянным профилем)...")
+    print("🚀 Старт новой сессии Chromium...")
     session_start_time = time.time()
     cleanup_after_rain_at = None
     last_internal_health_check = time.time()
     ws_connected_event = asyncio.Event()
 
     rain_finish_task = None
-    os.makedirs(PROFILE_DIR, exist_ok=True)
 
     async with async_playwright() as p:
-        context = await p.chromium.launch_persistent_context(
-            user_data_dir=PROFILE_DIR,
+        browser = await p.chromium.launch(
             headless=True,
             args=[
                 "--no-sandbox",
@@ -102,22 +105,27 @@ async def run_session():
                 "--disable-webgl",
                 "--disable-3d-apis",
                 "--mute-audio",
+                "--no-first-run",
                 "--disable-background-networking",
                 "--disable-default-apps",
                 "--disable-extensions",
                 "--disable-sync",
                 "--disable-translate",
+                "--disable-blink-features=AutomationControlled",
                 "--js-flags=--max-old-space-size=128",
                 "--window-size=1280,720"
-            ],
+            ]
+        )
+
+        context = await browser.new_context(
             viewport={"width": 1280, "height": 720},
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
             locale="en-US"
         )
 
-        page = context.pages[0] if context.pages else await context.new_page()
+        page = await context.new_page()
         await stealth_async(page)
-        page.set_default_timeout(15000)
+        page.set_default_timeout(20000)
 
         # Отключаем анимации для экономии CPU
         await page.add_init_script("""
@@ -245,16 +253,16 @@ async def run_session():
         last_internal_health_check = time.time()
 
         try:
-            await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=40000)
+            await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
             if "Timeout" in str(e):
                 print("⚠️ Таймаут page.goto, продолжаем...")
             else:
                 raise e
 
-        # Ожидание сокета
-        print("🔍 Ожидание сокета...")
-        for attempt in range(1, 35):
+        # ================= ОЖИДАНИЕ ВХОДА И СОКЕТА (ДО 120 СЕКУНД) =================
+        print("🔍 Ожидание сокета и проверка Cloudflare...")
+        for attempt in range(1, 61):
             last_internal_health_check = time.time()
 
             if ws_connected_event.is_set():
@@ -263,20 +271,43 @@ async def run_session():
 
             try:
                 title = await page.title()
+
+                # Если висит проверка Cloudflare
                 if "Just a moment" in title or "Cloudflare" in title:
-                    el = await page.query_selector("iframe[src*='challenges.cloudflare.com']")
-                    if el:
-                        box = await el.bounding_box()
-                        if box and box["width"] > 50:
-                            print("👆 Клик по Turnstile...")
-                            await page.mouse.click(box["x"] + 28, box["y"] + (box["height"] / 2))
+                    print(f"📄 [{attempt}/60] Висит Cloudflare ('{title}'). Ищем чекбокс Turnstile...")
+
+                    # 1. Попытка клика через frame_locator
+                    try:
+                        locator = page.frame_locator("iframe[src*='challenges.cloudflare.com']").locator("input[type='checkbox'], #challenge-stage, .ctp-checkbox-label")
+                        if await locator.count() > 0:
+                            await locator.first.click(timeout=1500)
+                            print("👆 Клик по чекбоксу Turnstile (locator)!")
+                    except Exception:
+                        pass
+
+                    # 2. Попытка клика по координатам виджета
+                    try:
+                        for ifr in await page.query_selector_all("iframe"):
+                            src = (await ifr.get_attribute("src")) or ""
+                            if "challenges.cloudflare.com" in src or "turnstile" in src:
+                                box = await ifr.bounding_box()
+                                if box and box["width"] > 50 and box["height"] > 20:
+                                    print(f"👆 Клик по координатам Turnstile ({int(box['width'])}x{int(box['height'])})...")
+                                    await page.mouse.click(box["x"] + 28, box["y"] + (box["height"] / 2))
+                                    break
+                    except Exception:
+                        pass
+
+                else:
+                    print(f"📄 [{attempt}/60] Заголовок сайта: '{title}'. Ждем подключение сокета...")
+
             except Exception:
                 pass
 
-            await asyncio.sleep(1)
+            await asyncio.sleep(2)
 
         if not ws_connected_event.is_set():
-            raise RuntimeError("Таймаут: сокет не подключился.")
+            raise RuntimeError("Таймаут: сокет не подключился за 120 секунд.")
 
         print("🎯 Сниффер полностью готов и слушает чат 24/7.")
 
@@ -298,12 +329,18 @@ async def run_session():
                 print("✨ Окно тишины (2.5 мин после рейна). Плановый перезапуск ОЗУ...")
                 break
 
-            # Защита от деградации памяти
+            # Защита от деградации памяти (каждые 2.5 часа)
             if time.time() - session_start_time > 9000:
                 print("⏰ Достигнут лимит 9000с. Плановый перезапуск...")
                 break
 
+        try:
+            await page.unroute("**/*")
+        except Exception:
+            pass
+
         await context.close()
+        await browser.close()
 
 # ================= ТОЧКА ВХОДА =================
 async def main():
@@ -314,11 +351,11 @@ async def main():
         try:
             await run_session()
         except Exception as err:
-            print(f"⚠️ Ошибка сессии: {err}. Перезапуск через 2с...")
+            print(f"⚠️ Ошибка сессии: {err}. Перезапуск через 5с...")
         finally:
             gc.collect()
             print("✨ Память процесса очищена.")
-        await asyncio.sleep(2)
+        await asyncio.sleep(5)
 
 if __name__ == "__main__":
     asyncio.run(main())
