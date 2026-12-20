@@ -26,7 +26,7 @@ rain_monitor_task = None
 ws_connected_event = asyncio.Event()
 
 # =============================================================================
-# ВЕБ-СЕРВЕР (С ПОЛНОСТЬЮ ОТКЛЮЧЕННЫМ СПАМ-ЛОГОМ /status)
+# ВЕБ-СЕРВЕР (БЕЗ СПАМА В ЛОГАХ)
 # =============================================================================
 
 async def handle_status(request):
@@ -60,7 +60,7 @@ async def handle_set_status(request):
         RAIN_STATE["updated_at"] = now
         if rain_monitor_task and not rain_monitor_task.done():
             rain_monitor_task.cancel()
-        logging.info("⚙️ [API] Статус сброшен вручную (/status reset)")
+        logging.info("⚙️ [API] Статус сброшен в дефолт (/status reset)")
     else:
         new_active = str(data.get("active", "")).lower() in ("true", "1")
         RAIN_STATE["active"] = new_active
@@ -71,7 +71,7 @@ async def handle_set_status(request):
             RAIN_STATE["started_at"] = now
             if RAIN_STATE["amount"] == "0.00":
                 RAIN_STATE["amount"] = "100.00"
-        logging.info(f"⚙️ [API] Ручной оверрайд статуса: active={new_active}")
+        logging.info(f"⚙️ [API] Ручной оверрайд: active={new_active}")
 
     return web.json_response({"success": True, "state": RAIN_STATE}, headers={"Access-Control-Allow-Origin": "*"})
 
@@ -86,7 +86,7 @@ async def send_to_worker(event_type, payload_data):
         async with ClientSession(timeout=timeout) as session:
             async with session.post(WORKER_URL, json=payload) as resp:
                 if resp.status == 200:
-                    logging.info(f"🚀 [WEBHOOK -> WORKER] Отправлено событие: {event_type}")
+                    logging.info(f"🚀 [WEBHOOK -> WORKER] Отправлено: {event_type}")
     except Exception as e:
         logging.error(f"❌ [WEBHOOK ERROR]: {e}")
 
@@ -126,7 +126,7 @@ async def monitor_rain_dom_finish(page, started_at_ms, duration_ms):
             if not is_rain_banner_visible:
                 disappeared_count += 1
                 if disappeared_count >= 2:
-                    logging.info("🏁 [DOM MONITOR] Плашка рейна исчезла с сайта. Финиш рейна!")
+                    logging.info("🏁 [DOM MONITOR] Рейн окончен (плашка пропала с сайта)!")
                     await finalize_rain()
                     break
             else:
@@ -154,7 +154,7 @@ async def finalize_rain():
     })
 
 # =============================================================================
-# ПАРСЕР WEBSOCKET СОБЫТИЙ
+# ПАРСИНГ WEBSOCKET
 # =============================================================================
 
 async def handle_ws_frame(frame_text, page):
@@ -171,14 +171,14 @@ async def handle_ws_frame(frame_text, page):
         event_data = raw_json[1] if isinstance(raw_json[1], dict) else {}
         now = int(time.time() * 1000)
 
-        # 1. СТАРТ РЕЙНА
+        # 1. СТАРТ
         if event_type == "chat.rain":
             raw_val = event_data.get("value") or event_data.get("totalValue") or event_data.get("amount") or 0
             formatted_amount = f"{(float(raw_val) / 100):.2f}"
             duration = int(event_data.get("duration") or 180000)
             started_at = int(event_data.get("startedAt") or now)
 
-            logging.info(f"🌧 [WS] СТАРТ РЕЙНА! Банк: {formatted_amount}$")
+            logging.info(f"🌧 [WS] СТАРТ РЕЙНА: {formatted_amount}$")
 
             RAIN_STATE["manual_override"] = False
             RAIN_STATE["active"] = True
@@ -222,17 +222,16 @@ async def handle_ws_frame(frame_text, page):
         pass
 
 # =============================================================================
-# АКТИВНЫЙ ОБХОД КАПЧИ
+# ОБХОД КАПЧИ
 # =============================================================================
 
 async def solve_cloudflare(page):
-    """Быстрый поиск и клик по чекбоксу Cloudflare"""
     try:
         for frame in page.frames:
             try:
                 cb = frame.locator('input[type="checkbox"], #challenge-stage, .ctp-checkbox-label, div.mark')
                 if await cb.count() > 0 and await cb.first.is_visible():
-                    logging.info("🎯 [CLOUDFLARE] Найден чекбокс капчи, прожимаем...")
+                    logging.info("🎯 [CLOUDFLARE] Обнаружен чекбокс капчи, кликаем...")
                     await cb.first.click(delay=100)
                     return True
             except Exception:
@@ -242,7 +241,6 @@ async def solve_cloudflare(page):
         if await cf_widget.count() > 0 and await cf_widget.first.is_visible():
             box = await cf_widget.first.bounding_box()
             if box:
-                logging.info("🎯 [CLOUDFLARE] Клик по области виджета...")
                 await page.mouse.click(box["x"] + 30, box["y"] + box["height"] / 2)
                 return True
     except Exception:
@@ -250,7 +248,7 @@ async def solve_cloudflare(page):
     return False
 
 # =============================================================================
-# БРАУЗЕР PLAYWRIGHT 24/7 С БЫСТРЫМ WATCHDOG
+# БРАУЗЕР PLAYWRIGHT С КОНТРОЛЕМ ОЗУ (<200 МБ)
 # =============================================================================
 
 async def run_playwright():
@@ -263,7 +261,7 @@ async def run_playwright():
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
-                "--use-gl=swiftshader",  # Обязательно для прохождения Turnstile
+                "--use-gl=swiftshader",
                 "--mute-audio",
                 "--js-flags=--max-old-space-size=128",
                 "--disable-blink-features=AutomationControlled",
@@ -282,18 +280,30 @@ async def run_playwright():
 
         page = await context.new_page()
 
-        # ПОЛНОСТЬЮ БЛОКИРУЕМ INTERCOM И МУСОР (Больше никакого wss://intercom.io!)
+        # УМНЫЙ ФИЛЬТР: капче разрешаем картинки, сайту блокируем медиа (спасает от OOM)
         async def route_filter(route):
             req_url = route.request.url.lower()
+
+            # 1. Разрешаем ресурсы для прохождения Cloudflare Turnstile
+            if "challenges.cloudflare.com" in req_url or "challenge-platform" in req_url:
+                await route.continue_()
+                return
+
+            # 2. Наглухо блокируем аналитику и чаты
             if any(bad in req_url for bad in ["intercom.io", "sentry.io", "google-analytics", "hotjar", "crisp.chat"]):
                 await route.abort()
-            else:
-                await route.continue_()
+                return
+
+            # 3. Блокируем тяжелые картинки скинов, видео и шрифты самого сайта bandit.camp
+            if route.request.resource_type in ["image", "media", "font"]:
+                await route.abort()
+                return
+
+            await route.continue_()
 
         await page.route("**/*", route_filter)
 
         def on_websocket(ws):
-            # Слушаем ТОЛЬКО сокет bandit.camp
             if "bandit.camp" in ws.url:
                 ws_connected_event.set()
                 logging.info("🎉 [SUCCESS] Подключен боевой сокет api.bandit.camp!")
@@ -307,32 +317,38 @@ async def run_playwright():
         except Exception:
             pass
 
-        # АКТИВНЫЙ ВХОД: каждые 1.5 секунды проверяем, если сокета нет — кликаем капчу
-        for attempt in range(1, 20):
+        # Первый проход капчи
+        for _ in range(15):
             if ws_connected_event.is_set():
                 break
             await solve_cloudflare(page)
             await asyncio.sleep(1.5)
 
-        # WATCHDOG 24/7: если целевой сокет не подключен — релоадим моментально
+        # WATCHDOG 24/7 С БЫСТРЫМ РЕЛОАДОМ И ОЧИСТКОЙ ПАМЯТИ
+        last_mem_clean = time.time()
         while True:
-            await asyncio.sleep(8)
+            await asyncio.sleep(10)
+
+            # Если сокет почему-то потерялся — быстрый релоад без зависания
             if not ws_connected_event.is_set():
-                logging.warning("⚠️ [WATCHDOG] Сокет bandit.camp не обнаружен! Быстрый релоад страницы...")
+                logging.warning("⚠️ [WATCHDOG] Сокет не активен, быстрый релоад...")
                 try:
-                    await page.reload(wait_until="domcontentloaded", timeout=25000)
+                    await page.reload(wait_until="commit", timeout=10000)
                     for _ in range(6):
                         if ws_connected_event.is_set():
                             break
                         await solve_cloudflare(page)
                         await asyncio.sleep(1.5)
                 except Exception as e:
-                    logging.error(f"Ошибка релоада: {e}")
+                    logging.debug(f"Reload notice: {e}")
             else:
-                try:
-                    await page.evaluate("1 + 1")
-                except Exception:
-                    pass
+                # Регулярная сборка мусора V8 каждые 3 минуты (чтобы контейнер не перезагружался)
+                if time.time() - last_mem_clean > 180:
+                    try:
+                        await page.evaluate("window.gc && window.gc()")
+                    except Exception:
+                        pass
+                    last_mem_clean = time.time()
 
 # =============================================================================
 # ТОЧКА ВХОДА
@@ -344,7 +360,6 @@ async def main():
     app.router.add_get("/status", handle_status)
     app.router.add_post("/set-status", handle_set_status)
 
-    # access_log=None ПОЛНОСТЬЮ ОТКЛЮЧАЕТ СПАМ В КОНСОЛИ ОТ test.py
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
