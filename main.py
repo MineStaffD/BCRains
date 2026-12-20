@@ -268,9 +268,32 @@ async def solve_cloudflare(page):
 # ЗАПУСК CHROMIUM С МИНИМАЛЬНЫМ ПОТРЕБЛЕНИЕМ RAM
 # =============================================================================
 
+async def solve_cloudflare(page):
+    logging.info("🕵️‍♂️ Проверка наличия Cloudflare Turnstile...")
+    for attempt in range(25):
+        if ws_connected_event.is_set():
+            logging.info("✅ [CLOUDFLARE] Сокет bandit.camp уже подключен!")
+            return True
+        try:
+            # Клик по чекбоксу во всех найденных фреймах
+            for frame in page.frames:
+                try:
+                    cb = frame.locator('input[type="checkbox"], .ctp-checkbox-label, #challenge-stage')
+                    if await cb.count() > 0 and await cb.first.is_visible():
+                        logging.info("🎯 [CLOUDFLARE] Чекбокс найден, кликаем...")
+                        await cb.first.click(delay=120)
+                        await asyncio.sleep(2)
+                        break
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        await asyncio.sleep(1.5)
+    return False
+
 async def run_playwright():
     async with async_playwright() as p:
-        logging.info("🚀 Запуск Chromium с ограничением RAM (max-old-space-size=128)...")
+        logging.info("🚀 Запуск Chromium...")
         browser = await p.chromium.launch(
             headless=True,
             args=[
@@ -280,13 +303,7 @@ async def run_playwright():
                 "--disable-gpu",
                 "--use-gl=swiftshader",
                 "--mute-audio",
-                # Ограничение памяти для V8 движка (важнейший флаг для Render!)
                 "--js-flags=--max-old-space-size=128",
-                "--disable-background-networking",
-                "--disable-default-apps",
-                "--disable-extensions",
-                "--disable-sync",
-                "--disable-translate",
                 "--disable-blink-features=AutomationControlled",
                 "--window-size=1280,720"
             ]
@@ -296,60 +313,47 @@ async def run_playwright():
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
         )
 
-        # Маскировка под реального пользователя
-        await context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            window.chrome = { runtime: {} };
-            Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3] });
-            Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] });
-        """)
-
         page = await context.new_page()
 
-        # Блокировка рекламы и тяжелых медиа, но РАЗРЕШЕНИЕ картинок Cloudflare
-        async def route_filter(route):
-            req_url = route.request.url.lower()
-            # Разрешаем картинки для прохождения Turnstile капчи
-            if "challenges.cloudflare" in req_url or "cloudflare.com" in req_url:
-                await route.continue_()
-            # Блокируем медиа-мусор и тяжелые стили на самом сайте
-            elif route.request.resource_type in ["image", "media", "font"]:
-                await route.abort()
-            else:
-                await route.continue_()
+        # Отключаем тяжелые CSS-анимации без блокировки картинок (чтобы не ломать капчу и React)
+        await page.add_init_script("""
+            const style = document.createElement('style');
+            style.innerHTML = '* { animation: none !important; transition: none !important; }';
+            document.head && document.head.appendChild(style);
+        """)
 
-        await page.route("**/*", route_filter)
-
-        # Ловим коннект целевого сокета
         def on_websocket(ws):
             logging.info(f"🔌 WebSocket подключен: {ws.url}")
             if "bandit.camp" in ws.url:
                 ws_connected_event.set()
-                logging.info("🎉 [SUCCESS] Подключен целевой сокет api.bandit.camp!")
+                logging.info("🎉 [SUCCESS] Подключен сокет api.bandit.camp!")
             ws.on("framereceived", lambda payload: asyncio.create_task(handle_ws_frame(payload, page)))
 
         page.on("websocket", on_websocket)
 
-        logging.info("🌐 Открытие bandit.camp...")
+        logging.info("🌐 Загрузка bandit.camp...")
         try:
-            # Ожидаем только DOM (domcontentloaded) - экономит время и ресурсы
             await page.goto("https://bandit.camp/", wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
-            logging.warning(f"Goto warning: {e}")
+            logging.warning(f"Goto note: {e}")
 
-        # Прохождение капчи
         await solve_cloudflare(page)
 
-        # Постоянный легкий пинг вкладки (раз в 150 секунд очищаем кэш памяти браузера)
-        cleanup_timer = time.time() + 150
+        # WATCHDOG: если через 35 секунд боевой сокет не ожил — перезагружаем страницу
+        watchdog_time = time.time() + 35
         while True:
-            await asyncio.sleep(10)
+            await asyncio.sleep(5)
+            if not ws_connected_event.is_set() and time.time() > watchdog_time:
+                logging.warning("⚠️ [WATCHDOG] Сокет bandit.camp не появился за 35с. Принудительный релоад страницы...")
+                try:
+                    await page.reload(wait_until="domcontentloaded", timeout=30000)
+                    await solve_cloudflare(page)
+                except Exception as e:
+                    logging.error(f"Ошибка релоада: {e}")
+                watchdog_time = time.time() + 40
+            
             try:
                 await page.evaluate("1 + 1")
-                # Ручная очистка неиспользуемой памяти в Chromium
-                if time.time() > cleanup_timer:
-                    await page.evaluate("window.gc && window.gc()")
-                    cleanup_timer = time.time() + 150
             except Exception:
                 pass
 
