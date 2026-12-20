@@ -1,100 +1,263 @@
-# -*- coding: utf-8 -*-
-import asyncio
-import json
-import logging
 import os
-import sys
+import json
 import time
-import gc
-import threading
-import urllib.request
-from flask import Flask
+import asyncio
+import logging
+from aiohttp import web, ClientSession, ClientTimeout
 from playwright.async_api import async_playwright
-from playwright_stealth import stealth_async
 
-# ================= КОНФИГУРАЦИЯ =================
-PORT = int(os.environ.get("PORT", 10000))
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+# Воркер для отправки уведомлений
 WORKER_URL = os.environ.get("WORKER_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
-TARGET_URL = "https://bandit.camp"
+PORT = int(os.environ.get("PORT", 10000))
 
-last_internal_health_check = time.time()
-cleanup_after_rain_at = None
+# Центральное состояние рейна в памяти Render
+RAIN_STATE = {
+    "active": False,
+    "status": "Finished",
+    "amount": "0.00",
+    "started_at": 0,
+    "duration": 180000,
+    "manual_override": False,
+    "updated_at": 0
+}
 
-# ================= FLASK & WATCHDOG =================
-app = Flask("main")
-log = logging.getLogger("werkzeug")
-log.setLevel(logging.ERROR)
+rain_monitor_task = None
+current_page = None
 
-@app.route("/", methods=["GET", "HEAD"])
-def health_endpoint():
-    return "OK", 200
+# =============================================================================
+# ВЕБ-СЕРВЕР (AIOHTTP) ДЛЯ СТАТУСА И КОМАНД
+# =============================================================================
 
-def run_flask():
-    app.run(host="0.0.0.0", port=PORT)
+async def handle_status(request):
+    """Эндпоинт моментальной отдачи статуса для test.py и Cloudflare Worker"""
+    return web.json_response({
+        "active": RAIN_STATE["active"],
+        "status": RAIN_STATE["status"],
+        "amount": RAIN_STATE["amount"],
+        "startedAt": RAIN_STATE["started_at"],
+        "duration": RAIN_STATE["duration"],
+        "manualOverride": RAIN_STATE["manual_override"],
+        "serverTime": int(time.time() * 1000)
+    }, headers={
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache"
+    })
 
-def watchdog_monitor():
-    global last_internal_health_check
+async def handle_set_status(request):
+    """Эндпоинт ручной смены статуса через команды /status true/false/reset"""
+    global rain_monitor_task
+    try:
+        data = await request.json()
+    except Exception:
+        data = dict(request.query)
+
+    now = int(time.time() * 1000)
+    is_reset = str(data.get("reset", "")).lower() in ("true", "1")
+
+    if is_reset:
+        RAIN_STATE["manual_override"] = False
+        RAIN_STATE["active"] = False
+        RAIN_STATE["status"] = "Finished"
+        RAIN_STATE["updated_at"] = now
+        if rain_monitor_task and not rain_monitor_task.done():
+            rain_monitor_task.cancel()
+        logging.info("⚙️ [API] Статус сброшен в дефолт (/status reset)")
+    else:
+        new_active = str(data.get("active", "")).lower() in ("true", "1")
+        RAIN_STATE["active"] = new_active
+        RAIN_STATE["status"] = "Active" if new_active else "Finished"
+        RAIN_STATE["manual_override"] = True
+        RAIN_STATE["updated_at"] = now
+        if new_active:
+            if RAIN_STATE["amount"] == "0.00":
+                RAIN_STATE["amount"] = "100.00"
+            RAIN_STATE["started_at"] = now
+        logging.info(f"⚙️ [API] Ручной оверрайд статуса: active={new_active}")
+
+    return web.json_response({"success": True, "state": RAIN_STATE}, headers={"Access-Control-Allow-Origin": "*"})
+
+# =============================================================================
+# ОТПРАВКА ВЕБХУКОВ НА CLOUDFLARE WORKER
+# =============================================================================
+
+async def send_to_worker(event_type, payload_data):
+    """Отправляет событие воркеру для мгновенного обновления Telegram"""
+    try:
+        payload = {"event": event_type, "data": payload_data}
+        timeout = ClientTimeout(total=5)
+        async with ClientSession(timeout=timeout) as session:
+            async with session.post(WORKER_URL, json=payload) as resp:
+                if resp.status == 200:
+                    logging.info(f"🚀 [WEBHOOK -> WORKER] Успешно отправлено событие: {event_type}")
+                else:
+                    logging.warning(f"⚠️ [WEBHOOK -> WORKER] Код ответа воркера: {resp.status}")
+    except Exception as e:
+        logging.error(f"❌ [WEBHOOK ERROR]: {e}")
+
+# =============================================================================
+# РЕАКТИВНЫЙ НАБЛЮДАТЕЛЬ ЗА DOM ДЛЯ ДЕТЕКЦИИ ОКОНЧАНИЯ РЕЙНА
+# =============================================================================
+
+async def monitor_rain_dom_finish(page, started_at_ms, duration_ms):
+    """
+    Не спит по таймеру!
+    Каждые 1.5 сек проверяет фактическое наличие баннера/кнопки сбора рейна в DOM.
+    """
+    logging.info("👀 [DOM MONITOR] Запущен наблюдатель за элементами рейна на сайте...")
+    # Ждём 4 секунды после сокета, чтобы сайт точно отрисовал плашку
+    await asyncio.sleep(4)
+
+    disappeared_count = 0
+    max_failsafe_time = (started_at_ms / 1000) + (duration_ms / 1000) + 45
+
     while True:
-        time.sleep(10)
-        elapsed = time.time() - last_internal_health_check
-        if elapsed > 150:
-            print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Принудительный перезапуск контейнера...")
-            os._exit(1)
+        try:
+            await asyncio.sleep(1.5)
 
-# ================= МГНОВЕННАЯ ОТПРАВКА ВОРКЕРУ =================
-http_opener = urllib.request.build_opener(urllib.request.HTTPHandler)
+            # Проверяем, не сбросили ли статус вручную
+            if not RAIN_STATE["active"]:
+                logging.info("🛑 [DOM MONITOR] Наблюдение остановлено (статус уже не active).")
+                break
 
-def send_to_worker_sync(payload_data):
+            # Ищем активный баннер или кнопку рейна на странице
+            is_rain_banner_visible = await page.evaluate('''() => {
+                const elements = Array.from(document.querySelectorAll('button, div, span, a'));
+                return elements.some(el => {
+                    const text = (el.innerText || '').toLowerCase();
+                    const isRainRelated = text.includes('join now to get free scrap') || 
+                                          text.includes('free scrap based') || 
+                                          text.includes('rakeback rain') ||
+                                          text.includes('rain ending in') ||
+                                          (text.includes('joined') && text.includes('$'));
+                    
+                    if (!isRainRelated) return false;
+                    
+                    const rect = el.getBoundingClientRect();
+                    const isVisible = rect.width > 0 && rect.height > 0 && window.getComputedStyle(el).visibility !== 'hidden';
+                    return isVisible;
+                });
+            }''')
+
+            if not is_rain_banner_visible:
+                disappeared_count += 1
+                logging.info(f"🔍 [DOM MONITOR] Элемент рейна не найден в DOM ({disappeared_count}/2)...")
+                if disappeared_count >= 2:
+                    logging.info("🏁 [DOM MONITOR] Баннер рейна полностью исчез! Фиксируем окончание рейна.")
+                    await finalize_rain()
+                    break
+            else:
+                disappeared_count = 0
+
+            # Страховочный таймаут на случай критического зависания скрипта на сайте
+            if time.time() > max_failsafe_time:
+                logging.warning("⚠️ [DOM MONITOR] Сработал страховочный таймаут. Завершаем рейн.")
+                await finalize_rain()
+                break
+
+        except asyncio.CancelledError:
+            logging.info("🛑 [DOM MONITOR] Таска наблюдения отменена.")
+            break
+        except Exception as e:
+            logging.error(f"❌ [DOM MONITOR ERROR]: {e}")
+            await asyncio.sleep(2)
+
+async def finalize_rain():
+    """Переключает статус в Finished и уведомляет воркер"""
+    RAIN_STATE["active"] = False
+    RAIN_STATE["status"] = "Finished"
+    RAIN_STATE["manual_override"] = False
+    RAIN_STATE["updated_at"] = int(time.time() * 1000)
+
+    await send_to_worker("finish", {
+        "amount": RAIN_STATE["amount"],
+        "status": "Finished"
+    })
+
+# =============================================================================
+# ПАРСИНГ WEBSOCKET В PLAYWRIGHT
+# =============================================================================
+
+async def handle_ws_frame(frame_text, page):
+    global rain_monitor_task
     try:
-        data_bytes = json.dumps(payload_data).encode("utf-8")
-        req = urllib.request.Request(
-            WORKER_URL,
-            data=data_bytes,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "bc-sniffer/2.0",
-                "Connection": "keep-alive"
-            },
-            method="POST"
-        )
-        with http_opener.open(req, timeout=5) as resp:
-            print(f"🚀 [ВОРКЕР] Отправлено успешно! Код: {resp.status}")
-    except Exception as err:
-        print(f"❌ [ВОРКЕР] Ошибка отправки: {err}")
-
-# ================= ФИЛЬТРАЦИЯ ТРАФИКА =================
-async def route_filter(route):
-    try:
-        req = route.request
-        url_lower = req.url.lower()
-
-        # Пропускаем служебные запросы Cloudflare
-        if any(k in url_lower for k in ["cloudflare", "challenges", "turnstile", "cdn-cgi"]):
-            await route.continue_()
+        # SockJS пакеты имеют вид: a["event_name", {...}]
+        if not frame_text.startswith('a["'):
             return
 
-        # Блокируем картинки, медиа и шрифты сайта для экономии ОЗУ
-        if req.resource_type in ["image", "media", "font"]:
-            await route.abort()
-        else:
-            await route.continue_()
-    except Exception:
-        # Игнорируем ошибки при закрытии страницы
-        pass
+        raw_json = json.loads(frame_text[1:])
+        if not isinstance(raw_json, list) or len(raw_json) < 2:
+            return
 
-# ================= СЕССИЯ PLAYWRIGHT =================
-async def run_session():
-    global last_internal_health_check, cleanup_after_rain_at
+        event_type = raw_json[0]
+        event_data = raw_json[1] if isinstance(raw_json[1], dict) else {}
 
-    print("🚀 Старт новой сессии Chromium...")
-    session_start_time = time.time()
-    cleanup_after_rain_at = None
-    last_internal_health_check = time.time()
-    ws_connected_event = asyncio.Event()
+        now = int(time.time() * 1000)
 
-    rain_finish_task = None
+        # ----------------- 1. СТАРТ РЕЙНА (chat.rain) -----------------
+        if event_type == "chat.rain":
+            raw_val = event_data.get("value") or event_data.get("totalValue") or event_data.get("amount") or 0
+            formatted_amount = f"{(float(raw_val) / 100):.2f}"
+            duration = int(event_data.get("duration") or 180000)
+            started_at = int(event_data.get("startedAt") or now)
 
+            logging.info(f"🌧 [WS DETECTED] НАЧАЛО РЕЙНА! Сумма: {formatted_amount}$, Длительность: {duration/1000}с")
+
+            # Сбрасываем любой ручной /status false
+            RAIN_STATE["manual_override"] = False
+            RAIN_STATE["active"] = True
+            RAIN_STATE["status"] = "Active"
+            RAIN_STATE["amount"] = formatted_amount
+            RAIN_STATE["started_at"] = started_at
+            RAIN_STATE["duration"] = duration
+            RAIN_STATE["updated_at"] = now
+
+            # Уведомляем воркер (он отправит новое сообщение в Telegram)
+            await send_to_worker("start", {
+                "amount": formatted_amount,
+                "duration": duration,
+                "startedAt": started_at
+            })
+
+            # Запускаем отслеживание финиша через DOM
+            if rain_monitor_task and not rain_monitor_task.done():
+                rain_monitor_task.cancel()
+            rain_monitor_task = asyncio.create_task(monitor_rain_dom_finish(page, started_at, duration))
+
+        # ----------------- 2. ДОНАТ В РЕЙН (chat.rain.tip) -----------------
+        elif event_type in ("chat.rain.tip", "chat.rain.tipped"):
+            if not RAIN_STATE["active"]:
+                return
+
+            tip_raw = event_data.get("amount") or event_data.get("value") or event_data.get("tip") or 0
+            tip_val = float(tip_raw) / 100
+            current_val = float(RAIN_STATE["amount"] or 0)
+            new_amount = f"{(current_val + tip_val):.2f}"
+
+            logging.info(f"💸 [WS DETECTED] ДОНАТ В РЕЙН (+{tip_val:.2f}$)! Новый банк: {new_amount}$")
+
+            RAIN_STATE["amount"] = new_amount
+            RAIN_STATE["updated_at"] = now
+
+            # Уведомляем воркер (он ОТРЕДАКТИРУЕТ старое сообщение в Telegram)
+            await send_to_worker("tip", {
+                "amount": new_amount,
+                "tipAdded": f"{tip_val:.2f}"
+            })
+
+    except Exception as e:
+        logging.debug(f"WS frame parse skip: {e}")
+
+# =============================================================================
+# ЗАПУСК БРАУЗЕРА PLAYWRIGHT
+# =============================================================================
+
+async def run_playwright():
+    global current_page
     async with async_playwright() as p:
+        logging.info("🚀 Запуск Chromium Playwright...")
         browser = await p.chromium.launch(
             headless=True,
             args=[
@@ -102,260 +265,53 @@ async def run_session():
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
-                "--disable-webgl",
-                "--disable-3d-apis",
+                "--use-gl=swiftshader",
                 "--mute-audio",
-                "--no-first-run",
-                "--disable-background-networking",
-                "--disable-default-apps",
-                "--disable-extensions",
-                "--disable-sync",
-                "--disable-translate",
-                "--disable-blink-features=AutomationControlled",
-                "--js-flags=--max-old-space-size=128",
-                "--window-size=1280,720"
+                "--disable-blink-features=AutomationControlled"
             ]
         )
-
         context = await browser.new_context(
             viewport={"width": 1280, "height": 720},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            locale="en-US"
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
         )
-
         page = await context.new_page()
-        await stealth_async(page)
-        page.set_default_timeout(20000)
-
-        # Отключаем анимации для экономии CPU
-        await page.add_init_script("""
-            const disableAnimations = () => {
-                const style = document.createElement('style');
-                style.textContent = `
-                    *, *::before, *::after {
-                        animation: none !important;
-                        transition: none !important;
-                    }
-                `;
-                document.head && document.head.appendChild(style);
-            };
-            window.addEventListener('DOMContentLoaded', disableAnimations);
-        """)
-
-        await page.route("**/*", route_filter)
-
-        # Точный таймер окончания рейна
-        async def trigger_rain_finish_timer(delay_sec):
-            try:
-                await asyncio.sleep(delay_sec)
-                print(f"🏁 [ФИНИШ]: Время рейна ({delay_sec}с) вышло! Отправляем chat.rain.finished в воркер...")
-                finish_payload = {"a": ["chat.rain.finished", {}]}
-                await asyncio.to_thread(send_to_worker_sync, finish_payload)
-
-                global cleanup_after_rain_at
-                cleanup_after_rain_at = time.time() + 150
-                print("⏳ Плановый перезапуск ОЗУ назначен через 150 секунд.")
-            except asyncio.CancelledError:
-                pass
+        current_page = page
 
         # Перехват WebSocket
         def on_websocket(ws):
-            nonlocal rain_finish_task
-
-            if "bandit.camp" in ws.url:
-                print(f"📡 WebSocket подключен: {ws.url}")
-                ws_connected_event.set()
-
-                def on_frame(payload):
-                    nonlocal rain_finish_task
-                    global cleanup_after_rain_at, last_internal_health_check
-                    last_internal_health_check = time.time()
-
-                    if not isinstance(payload, str):
-                        return
-
-                    if payload.startswith("a[") or "chat.rain" in payload or "rain" in payload:
-                        try:
-                            items = []
-                            if payload.startswith("a["):
-                                items = json.loads(payload[1:])
-                            else:
-                                raw_obj = json.loads(payload)
-                                if "a" in raw_obj:
-                                    items = [raw_obj["a"]]
-
-                            for item in items:
-                                parsed = item
-                                if isinstance(item, str):
-                                    try:
-                                        parsed = json.loads(item)
-                                    except Exception:
-                                        continue
-
-                                event_name = None
-                                event_payload = {}
-
-                                if isinstance(parsed, list) and len(parsed) >= 2:
-                                    event_name = parsed[0]
-                                    event_payload = parsed[1] if isinstance(parsed[1], dict) else {}
-                                elif isinstance(parsed, dict) and "a" in parsed and len(parsed["a"]) >= 2:
-                                    event_name = parsed["a"][0]
-                                    event_payload = parsed["a"][1] if isinstance(parsed["a"][1], dict) else {}
-
-                                if not event_name or not str(event_name).startswith("chat.rain"):
-                                    continue
-
-                                if event_name == "chat.rain.userCount":
-                                    continue
-
-                                # 1. СТАРТ РЕЙНА
-                                if event_name == "chat.rain":
-                                    cleanup_after_rain_at = None
-                                    duration_ms = event_payload.get("duration", 180000)
-                                    duration_sec = duration_ms / 1000.0
-
-                                    val = event_payload.get("value", 0) / 100.0
-                                    print(f"🌧 [WS РЕЙН СТАРТ]: chat.rain (Сумма: ${val:.2f}, Длительность: {duration_sec}с)")
-
-                                    if rain_finish_task and not rain_finish_task.done():
-                                        rain_finish_task.cancel()
-                                    rain_finish_task = asyncio.create_task(trigger_rain_finish_timer(duration_sec))
-
-                                    data_to_send = parsed if isinstance(parsed, dict) else {"a": parsed}
-                                    asyncio.create_task(asyncio.to_thread(send_to_worker_sync, data_to_send))
-
-                                # 2. ФИНИШ ОТ СЕРВЕРА
-                                elif event_name in ["chat.rain.finished", "chat.rain.ended", "chat.rain.finish"]:
-                                    print(f"🏁 [WS ФИНИШ ОТ СЕРВЕРА]: {event_name}")
-                                    if rain_finish_task and not rain_finish_task.done():
-                                        rain_finish_task.cancel()
-
-                                    cleanup_after_rain_at = time.time() + 150
-                                    print("⏳ Плановый перезапуск ОЗУ назначен через 150 секунд.")
-
-                                    data_to_send = {"a": ["chat.rain.finished", event_payload]}
-                                    asyncio.create_task(asyncio.to_thread(send_to_worker_sync, data_to_send))
-
-                                # 3. ДОНАТЫ В РЕЙН (TIP)
-                                else:
-                                    print(f"💸 [WS РЕЙН СОБЫТИЕ]: {event_name}")
-                                    data_to_send = parsed if isinstance(parsed, dict) else {"a": parsed}
-                                    asyncio.create_task(asyncio.to_thread(send_to_worker_sync, data_to_send))
-
-                        except Exception:
-                            pass
-
-                ws.on("framereceived", on_frame)
+            logging.info(f"🔌 WebSocket подключен: {ws.url}")
+            ws.on("framereceived", lambda payload: asyncio.create_task(handle_ws_frame(payload, page)))
 
         page.on("websocket", on_websocket)
 
-        print(f"🌐 Открываем {TARGET_URL}...")
-        last_internal_health_check = time.time()
-
+        logging.info("🌐 Переход на сайт bandit.camp...")
         try:
-            await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
+            await page.goto("https://bandit.camp/", wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
-            if "Timeout" in str(e):
-                print("⚠️ Таймаут page.goto, продолжаем...")
-            else:
-                raise e
+            logging.warning(f"Goto warning (нормально для фонового сокета): {e}")
 
-        # ================= ОЖИДАНИЕ ВХОДА И СОКЕТА (ДО 120 СЕКУНД) =================
-        print("🔍 Ожидание сокета и проверка Cloudflare...")
-        for attempt in range(1, 61):
-            last_internal_health_check = time.time()
-
-            if ws_connected_event.is_set():
-                print(f"⚡ Вход подтвержден по открытому WebSocket! (попытка {attempt})")
-                break
-
-            try:
-                title = await page.title()
-
-                # Если висит проверка Cloudflare
-                if "Just a moment" in title or "Cloudflare" in title:
-                    print(f"📄 [{attempt}/60] Висит Cloudflare ('{title}'). Ищем чекбокс Turnstile...")
-
-                    # 1. Попытка клика через frame_locator
-                    try:
-                        locator = page.frame_locator("iframe[src*='challenges.cloudflare.com']").locator("input[type='checkbox'], #challenge-stage, .ctp-checkbox-label")
-                        if await locator.count() > 0:
-                            await locator.first.click(timeout=1500)
-                            print("👆 Клик по чекбоксу Turnstile (locator)!")
-                    except Exception:
-                        pass
-
-                    # 2. Попытка клика по координатам виджета
-                    try:
-                        for ifr in await page.query_selector_all("iframe"):
-                            src = (await ifr.get_attribute("src")) or ""
-                            if "challenges.cloudflare.com" in src or "turnstile" in src:
-                                box = await ifr.bounding_box()
-                                if box and box["width"] > 50 and box["height"] > 20:
-                                    print(f"👆 Клик по координатам Turnstile ({int(box['width'])}x{int(box['height'])})...")
-                                    await page.mouse.click(box["x"] + 28, box["y"] + (box["height"] / 2))
-                                    break
-                    except Exception:
-                        pass
-
-                else:
-                    print(f"📄 [{attempt}/60] Заголовок сайта: '{title}'. Ждем подключение сокета...")
-
-            except Exception:
-                pass
-
-            await asyncio.sleep(2)
-
-        if not ws_connected_event.is_set():
-            raise RuntimeError("Таймаут: сокет не подключился за 120 секунд.")
-
-        print("🎯 Сниффер полностью готов и слушает чат 24/7.")
-
-        # ================= ОСНОВНОЙ РАБОЧИЙ ЦИКЛ =================
+        # Держим контекст живым 24/7
         while True:
-            await asyncio.sleep(30)
-            last_internal_health_check = time.time()
+            await asyncio.sleep(60)
 
-            try:
-                res = await page.evaluate("1 + 1")
-                if res != 2:
-                    raise RuntimeError("JS V8 check failed")
-            except Exception as e:
-                print(f"⚠️ Ошибка проверки движка: {e}")
-                raise e
+# =============================================================================
+# ТОЧКА ВХОДА
+# =============================================================================
 
-            # Окно тишины (2.5 мин после окончания рейна)
-            if cleanup_after_rain_at and time.time() >= cleanup_after_rain_at:
-                print("✨ Окно тишины (2.5 мин после рейна). Плановый перезапуск ОЗУ...")
-                break
-
-            # Защита от деградации памяти (каждые 2.5 часа)
-            if time.time() - session_start_time > 9000:
-                print("⏰ Достигнут лимит 9000с. Плановый перезапуск...")
-                break
-
-        try:
-            await page.unroute("**/*")
-        except Exception:
-            pass
-
-        await context.close()
-        await browser.close()
-
-# ================= ТОЧКА ВХОДА =================
 async def main():
-    threading.Thread(target=run_flask, daemon=True).start()
-    threading.Thread(target=watchdog_monitor, daemon=True).start()
+    app = web.Application()
+    app.router.add_get("/", lambda r: web.Response(text="Render Sniffer is running!"))
+    app.router.add_get("/status", handle_status)
+    app.router.add_post("/set-status", handle_set_status)
 
-    while True:
-        try:
-            await run_session()
-        except Exception as err:
-            print(f"⚠️ Ошибка сессии: {err}. Перезапуск через 5с...")
-        finally:
-            gc.collect()
-            print("✨ Память процесса очищена.")
-        await asyncio.sleep(5)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logging.info(f"🌍 Веб-сервер активен на порту {PORT}")
+
+    # Запускаем браузер в параллельном таске
+    await run_playwright()
 
 if __name__ == "__main__":
     asyncio.run(main())
