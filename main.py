@@ -1,286 +1,308 @@
-import asyncio
-import json
-import logging
-import os
-import sys
-import time
-import gc
-import threading
-import urllib.request
-from flask import Flask
-from playwright.async_api import async_playwright
-from playwright_stealth import stealth_async
+const NO_CACHE_HEADERS = {
+  'Content-Type': 'application/json',
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0',
+  'Pragma': 'no-cache',
+  'Expires': '0'
+};
 
-# ================= КОНФИГУРАЦИЯ =================
-PORT = int(os.environ.get("PORT", 10000))
-WORKER_URL = os.environ.get("WORKER_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
-TARGET_URL = "https://bandit.camp"
-PROFILE_DIR = "/app/chrome_profile"
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
 
-last_internal_health_check = time.time()
-cleanup_after_rain_at = None
+    // =========================================================================
+    // 1. ПРИЕМ СОБЫТИЙ ОТ RENDER (СНИФФЕРА)
+    // =========================================================================
+    if (request.method === 'POST' && url.pathname === '/ws-event') {
+      try {
+        const msg = await request.json();
+        const payload = msg.a ? msg.a : (Array.isArray(msg) ? msg : null);
 
-# ================= FLASK & WATCHDOG =================
-app = Flask("main")
-log = logging.getLogger("werkzeug")
-log.setLevel(logging.ERROR)
+        if (!payload || !Array.isArray(payload)) {
+          return new Response('OK', { status: 200, headers: NO_CACHE_HEADERS });
+        }
 
-@app.route("/", methods=["GET", "HEAD"])
-def health_endpoint():
-    return "OK", 200
+        const eventType = payload[0];
+        const eventData = payload[1];
 
-def run_flask():
-    app.run(host="0.0.0.0", port=PORT)
+        // ----------------- ФИНИШ РЕЙНА -----------------
+        if (eventType === 'chat.rain.finished') {
+          console.log('🏁 [ФИНИШ] Событие chat.rain.finished получено от Render');
+          const currentState = (await env.BOT_KV?.get('rain_state', 'json')) || { active: false, amount: '0.00' };
 
-def watchdog_monitor():
-    global last_internal_health_check
-    while True:
-        time.sleep(10)
-        elapsed = time.time() - last_internal_health_check
-        if elapsed > 150:
-            print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Перезапуск контейнера...")
-            os._exit(1)
+          // 1. МГНОВЕННО обновляем статус для /status
+          const updatedState = {
+            ...currentState,
+            active: false,
+            status: 'Finished',
+            finishedAt: Date.now()
+          };
+          await env.BOT_KV?.put('rain_state', JSON.stringify(updatedState));
 
-# ================= МГНОВЕННАЯ ОТПРАВКА ВОРКЕРУ =================
-# Держим сессию открытой (HTTP Keep-Alive), чтобы не тратить время на TLS рукопожатия
-http_opener = urllib.request.build_opener(urllib.request.HTTPHandler)
+          // 2. Редактируем сообщение в Telegram
+          ctx.waitUntil((async () => {
+            const activeMessages = (await env.BOT_KV?.get('active_messages', 'json')) || [];
+            if (activeMessages.length > 0) {
+              const finishedText = formatRainMessage(currentState.amount || '0.00', 'Finished');
+              for (const item of activeMessages) {
+                await editTelegram(item.chatId, item.messageId, finishedText, env);
+              }
+              await env.BOT_KV?.put('active_messages', JSON.stringify([]));
+            }
+          })());
 
-def send_to_worker_sync(payload_data):
-    try:
-        data_bytes = json.dumps(payload_data).encode("utf-8")
-        req = urllib.request.Request(
-            WORKER_URL,
-            data=data_bytes,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "bc-sniffer/2.0",
-                "Connection": "keep-alive"
-            },
-            method="POST"
-        )
-        with http_opener.open(req, timeout=5) as resp:
-            print(f"🚀 [ВОРКЕР] Отправлено мгновенно! Код: {resp.status}")
-    except Exception as err:
-        print(f"❌ [ВОРКЕР] Ошибка отправки: {err}")
+          return new Response('OK', { status: 200, headers: NO_CACHE_HEADERS });
+        }
 
-# ================= ФИЛЬТРАЦИЯ ТРАФИКА =================
-async def route_filter(route):
-    req = route.request
-    url_lower = req.url.lower()
+        // ----------------- СТАРТ ИЛИ ДОНАТ В РЕЙН -----------------
+        if (typeof eventType === 'string' && eventType.startsWith('chat.rain')) {
+          const currentState = (await env.BOT_KV?.get('rain_state', 'json')) || { active: false, amount: '0.00' };
 
-    if any(k in url_lower for k in ["cloudflare", "challenges", "turnstile", "cdn-cgi"]):
-        await route.continue_()
-        return
+          // Пропускаем донаты (tip), если рейн сейчас не активен
+          if (eventType === 'chat.rain.tip' || eventType.endsWith('.tip')) {
+            if (!currentState.active) {
+              return new Response('OK', { status: 200, headers: NO_CACHE_HEADERS });
+            }
+          }
 
-    if req.resource_type in ["image", "media", "font"]:
-        await route.abort()
-    else:
-        await route.continue_()
+          // Вычисляем сумму
+          let finalAmount = null;
+          if (typeof eventData === 'object' && eventData !== null) {
+            const rawTotal = eventData.value ?? eventData.totalValue ?? eventData.total ?? eventData.rain?.value;
+            if (rawTotal !== undefined && rawTotal !== null) {
+              finalAmount = (Number(rawTotal) / 100).toFixed(2);
+            } else if (eventData.amount || eventData.tip) {
+              const delta = Number(eventData.amount || eventData.tip) / 100;
+              finalAmount = (Number(currentState.amount || 0) + delta).toFixed(2);
+            }
+          }
 
-# ================= СЕССИЯ PLAYWRIGHT =================
-async def run_session():
-    global last_internal_health_check, cleanup_after_rain_at
+          if (!finalAmount) {
+            return new Response('OK', { status: 200, headers: NO_CACHE_HEADERS });
+          }
 
-    print("🚀 Старт сессии Chromium (с постоянным профилем)...")
-    session_start_time = time.time()
-    cleanup_after_rain_at = None
-    last_internal_health_check = time.time()
-    ws_connected_event = asyncio.Event()
+          const now = Date.now();
+          const isNewRain = !currentState.active;
 
-    os.makedirs(PROFILE_DIR, exist_ok=True)
+          if (isNewRain) {
+            console.log(`🌧 [СТАРТ] Новый рейн: ${finalAmount}$`);
 
-    async with async_playwright() as p:
-        # Запуск с постоянным профилем: сохраняет cf_clearance куки навсегда!
-        context = await p.chromium.launch_persistent_context(
-            user_data_dir=PROFILE_DIR,
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-webgl",
-                "--disable-3d-apis",
-                "--mute-audio",
-                "--disable-background-networking",
-                "--disable-default-apps",
-                "--disable-extensions",
-                "--disable-sync",
-                "--disable-translate",
-                "--js-flags=--max-old-space-size=128",
-                "--window-size=1280,720"
-            ],
-            viewport={"width": 1280, "height": 720},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            locale="en-US"
-        )
-
-        page = context.pages[0] if context.pages else await context.new_page()
-        await stealth_async(page)
-        page.set_default_timeout(15000)
-
-        # Отключаем CSS-анимации для разгрузки процессора
-        await page.add_init_script("""
-            const disableAnimations = () => {
-                const style = document.createElement('style');
-                style.textContent = `
-                    *, *::before, *::after {
-                        animation: none !important;
-                        transition: none !important;
-                    }
-                `;
-                document.head && document.head.appendChild(style);
+            // 1. МГНОВЕННО обновляем статус для ПК-кликера (/status)
+            const newState = {
+              active: true,
+              status: 'Active',
+              amount: finalAmount,
+              startedAt: eventData?.startedAtMs || eventData?.startedAt || now,
+              duration: eventData?.duration || 180000,
+              updatedAt: now
             };
-            window.addEventListener('DOMContentLoaded', disableAnimations);
-        """)
+            await env.BOT_KV?.put('rain_state', JSON.stringify(newState));
 
-        await page.route("**/*", route_filter)
+            // 2. Рассылаем уведомления в Telegram
+            ctx.waitUntil((async () => {
+              const messageText = formatRainMessage(finalAmount, 'Active');
+              const users = (await env.BOT_KV?.get('bot_users', 'json')) || [];
+              const activeMessages = [];
 
-        def on_websocket(ws):
-            if "bandit.camp" in ws.url:
-                print(f"📡 WebSocket подключен: {ws.url}")
-                ws_connected_event.set()
+              for (const chatId of users) {
+                const sent = await sendTelegram(chatId, messageText, env);
+                if (sent?.message_id) {
+                  activeMessages.push({ chatId, messageId: sent.message_id });
+                }
+              }
+              await env.BOT_KV?.put('active_messages', JSON.stringify(activeMessages));
+            })());
 
-                def on_frame(payload):
-                    global cleanup_after_rain_at, last_internal_health_check
-                    last_internal_health_check = time.time()
+          } else if (currentState.amount !== finalAmount) {
+            console.log(`💸 [ДОНАТ] Сумма обновилась: ${currentState.amount}$ -> ${finalAmount}$`);
 
-                    if not isinstance(payload, str):
-                        return
+            // Обновляем сумму в базе
+            await env.BOT_KV?.put('rain_state', JSON.stringify({
+              ...currentState,
+              amount: finalAmount,
+              updatedAt: now
+            }));
 
-                    if payload.startswith("a[") or 'chat.rain' in payload:
-                        try:
-                            items = []
-                            if payload.startswith("a["):
-                                items = json.loads(payload[1:])
-                            else:
-                                raw_obj = json.loads(payload)
-                                if "a" in raw_obj:
-                                    items = [raw_obj["a"]]
+            // Обновляем текст сообщения в TG
+            ctx.waitUntil((async () => {
+              const activeMessages = (await env.BOT_KV?.get('active_messages', 'json')) || [];
+              const messageText = formatRainMessage(finalAmount, 'Active');
+              for (const item of activeMessages) {
+                await editTelegram(item.chatId, item.messageId, messageText, env);
+              }
+            })());
+          }
+        }
 
-                            for item in items:
-                                parsed = item
-                                if isinstance(item, str):
-                                    try:
-                                        parsed = json.loads(item)
-                                    except Exception:
-                                        continue
+        return new Response('OK', { status: 200, headers: NO_CACHE_HEADERS });
+      } catch (err) {
+        return new Response('Error', { status: 400, headers: NO_CACHE_HEADERS });
+      }
+    }
 
-                                event_name = None
-                                if isinstance(parsed, list) and len(parsed) >= 2:
-                                    event_name = parsed[0]
-                                elif isinstance(parsed, dict) and "a" in parsed and len(parsed["a"]) >= 2:
-                                    event_name = parsed["a"][0]
+    // =========================================================================
+    // 2. ЭНДПОИНТ СТАТУСА ДЛЯ test.py (/status)
+    // =========================================================================
+    if (url.pathname === '/status') {
+      // Проверяем, не включен ли ручной режим через команду /status true/false
+      const override = await env.BOT_KV?.get('manual_override', 'json');
 
-                                if not event_name or not str(event_name).startswith("chat.rain"):
-                                    continue
+      if (override && override.enabled) {
+        return new Response(JSON.stringify({
+          active: override.active,
+          amount: override.amount || '0.00',
+          status: override.active ? 'Active' : 'Finished',
+          mode: 'manual_override'
+        }), { headers: NO_CACHE_HEADERS });
+      }
 
-                                if event_name == "chat.rain.userCount":
-                                    continue
+      // Если ручной режим выключен — отдаем чистые данные Render
+      const rainData = (await env.BOT_KV?.get('rain_state', 'json')) || { active: false, amount: '0.00' };
 
-                                print(f"🌧 [WS РЕЙН]: {event_name} -> {json.dumps(parsed, ensure_ascii=False)}")
+      return new Response(JSON.stringify({
+        active: !!rainData.active,
+        amount: rainData.amount || '0.00',
+        status: rainData.active ? 'Active' : 'Finished',
+        startedAt: rainData.startedAt || null,
+        duration: rainData.duration || null
+      }), { headers: NO_CACHE_HEADERS });
+    }
 
-                                if event_name == "chat.rain.finished":
-                                    cleanup_after_rain_at = time.time() + 150
-                                    print("⏳ Рейн окончен. Плановый перезапуск ОЗУ назначен через 150 секунд.")
-                                elif event_name == "chat.rain":
-                                    cleanup_after_rain_at = None
+    // Регистрация меню команд Telegram
+    if (request.method === 'GET' && url.pathname === '/set-commands') {
+      const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/setMyCommands`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          commands: [
+            { command: 'rain', description: 'Информация о последнем/текущем рейне' },
+            { command: 'status', description: 'Проверка или переключение статуса (/status true|false|reset)' }
+          ]
+        })
+      });
+      return new Response(JSON.stringify(await res.json()), { headers: NO_CACHE_HEADERS });
+    }
 
-                                data_to_send = parsed if isinstance(parsed, dict) else {"a": parsed}
-                                asyncio.create_task(asyncio.to_thread(send_to_worker_sync, data_to_send))
-                        except Exception:
-                            pass
+    if (request.method !== 'POST') {
+      return new Response('Bot is running', { status: 200 });
+    }
 
-                ws.on("framereceived", on_frame)
+    // =========================================================================
+    // 3. КОМАНДЫ TELEGRAM БОТА
+    // =========================================================================
+    try {
+      const update = await request.json();
 
-        page.on("websocket", on_websocket)
+      if (update.message && update.message.text) {
+        const chatId = update.message.chat.id;
+        const text = update.message.text.trim();
+        const parts = text.split(/\s+/);
+        const command = parts[0].toLowerCase();
+        const arg = parts[1] ? parts[1].toLowerCase() : null;
 
-        print(f"🌐 Открываем {TARGET_URL}...")
-        last_internal_health_check = time.time()
+        await saveUser(chatId, env);
 
-        try:
-            await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=40000)
-        except Exception as e:
-            if "Timeout" in str(e):
-                print("⚠️ Таймаут page.goto, продолжаем...")
-            else:
-                raise e
+        // --- КОМАНДА /rain (или /start) ---
+        if (command === '/rain' || command.startsWith('/rain@') || command === '/start') {
+          const rainData = (await env.BOT_KV?.get('rain_state', 'json')) || { active: false, amount: '0.00' };
 
-        # БЫСТРЫЙ ВХОД (1 секунда на итерацию)
-        print("🔍 Ожидание входа...")
-        for attempt in range(1, 35):
-            last_internal_health_check = time.time()
+          if (rainData.amount && rainData.amount !== '0.00') {
+            const currentStatus = rainData.active ? 'Active' : 'Finished';
+            await sendTelegram(chatId, formatRainMessage(rainData.amount, currentStatus), env);
+          } else {
+            await sendTelegram(chatId, "——————————————————\n 🌧 Рейна сейчас нет\n 💤 Status : Inactive\n——————————————————", env);
+          }
+          return new Response('OK', { headers: NO_CACHE_HEADERS });
+        }
 
-            if ws_connected_event.is_set():
-                print(f"⚡ Вход подтвержден по открытому WebSocket! (попытка {attempt})")
-                break
+        // --- КОМАНДА /status [true | false | reset] ---
+        if (command === '/status' || command.startsWith('/status@')) {
+          if (arg === 'true') {
+            // Принудительно включить Active
+            await env.BOT_KV?.put('manual_override', JSON.stringify({
+              enabled: true,
+              active: true,
+              amount: '100.00'
+            }));
+            await sendTelegram(chatId, "🔧 <b>[РУЧНОЙ РЕЖИМ]</b>\nСтатус на странице /status установлен в: <b>🟢 Active (true)</b>", env);
 
-            try:
-                title = await page.title()
-                if "Just a moment" not in title and "Cloudflare" not in title and "bandit" in title.lower():
-                    try:
-                        await asyncio.wait_for(ws_connected_event.wait(), timeout=5)
-                        break
-                    except asyncio.TimeoutError:
-                        pass
+          } else if (arg === 'false') {
+            // Принудительно включить Finished
+            await env.BOT_KV?.put('manual_override', JSON.stringify({
+              enabled: true,
+              active: false,
+              amount: '0.00'
+            }));
+            await sendTelegram(chatId, "🔧 <b>[РУЧНОЙ РЕЖИМ]</b>\nСтатус на странице /status установлен в: <b>🏁 Finished (false)</b>", env);
 
-                if "Just a moment" in title or "Cloudflare" in title:
-                    el = await page.query_selector("iframe[src*='challenges.cloudflare.com']")
-                    if el:
-                        box = await el.bounding_box()
-                        if box and box["width"] > 50:
-                            print("👆 Клик по Turnstile...")
-                            await page.mouse.click(box["x"] + 28, box["y"] + (box["height"] / 2))
-            except Exception:
-                pass
+          } else if (arg === 'reset') {
+            // Сброс на реальные данные
+            await env.BOT_KV?.put('manual_override', JSON.stringify({ enabled: false }));
+            await sendTelegram(chatId, "🔄 <b>Ручной статус сброшен!</b>\nТеперь страница /status показывает реальные данные от Render.", env);
 
-            await asyncio.sleep(1)
+          } else {
+            // Если без аргументов — покажем текущее состояние
+            const override = await env.BOT_KV?.get('manual_override', 'json');
+            const rainData = (await env.BOT_KV?.get('rain_state', 'json')) || { active: false, amount: '0.00' };
 
-        if not ws_connected_event.is_set():
-            raise RuntimeError("Таймаут: сокет не подключился.")
+            let msg = `📊 <b>Текущий статус API:</b>\n`;
+            if (override && override.enabled) {
+              msg += `⚠️ Режим: <b>РУЧНОЙ OVERRIDE</b>\nСтатус: <b>${override.active ? '🟢 Active' : '🏁 Finished'}</b>\n\n<i>Для возврата напишите: /status reset</i>`;
+            } else {
+              msg += `✅ Режим: <b>LIVE (Render)</b>\nСтатус: <b>${rainData.active ? '🟢 Active' : '🏁 Finished'}</b>\nСумма: <b>${rainData.amount}$</b>`;
+            }
+            await sendTelegram(chatId, msg, env);
+          }
+          return new Response('OK', { headers: NO_CACHE_HEADERS });
+        }
+      }
+    } catch (e) {}
 
-        print("🎯 Сниффер полностью готов и слушает чат 24/7.")
+    return new Response('OK', { status: 200, headers: NO_CACHE_HEADERS });
+  }
+};
 
-        # ================= ОСНОВНОЙ РАБОЧИЙ ЦИКЛ =================
-        while True:
-            await asyncio.sleep(30)
-            last_internal_health_check = time.time()
+// =========================================================================
+// ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+// =========================================================================
+function formatRainMessage(amount, status) {
+  const line = "——————————————————";
+  const icon = status === 'Active' ? '🟢' : '🏁';
+  return `${line}\n 🌧 Rakeback Rain: ${amount}$\n ${icon} Status : ${status}\n${line}`;
+}
 
-            # ИСПРАВЛЕНИЕ: нативная проверка V8 без конфликтующего asyncio.wait_for
-            try:
-                res = await page.evaluate("1 + 1")
-                if res != 2:
-                    raise RuntimeError("JS V8 check failed")
-            except Exception as e:
-                print(f"⚠️ Ошибка проверки движка: {e}")
-                raise e
+async function sendTelegram(chatId, text, env) {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
+    });
+    const data = await res.json();
+    return data.ok ? data.result : null;
+  } catch (e) {
+    return null;
+  }
+}
 
-            # Окно тишины (2.5 мин после окончания рейна)
-            if cleanup_after_rain_at and time.time() >= cleanup_after_rain_at:
-                print("✨ Окно тишины (2.5 мин после рейна). Плановый перезапуск ОЗУ...")
-                break
+async function editTelegram(chatId, messageId, text, env) {
+  try {
+    await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/editMessageText`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId, text, parse_mode: 'HTML' }),
+    });
+  } catch (e) {}
+}
 
-            # Защита от деградации памяти (каждые 2.5 часа)
-            if time.time() - session_start_time > 9000:
-                print("⏰ Достигнут лимит 9000с. Плановый перезапуск...")
-                break
-
-        await context.close()
-
-# ================= ТОЧКА ВХОДА =================
-async def main():
-    threading.Thread(target=run_flask, daemon=True).start()
-    threading.Thread(target=watchdog_monitor, daemon=True).start()
-
-    while True:
-        try:
-            await run_session()
-        except Exception as err:
-            print(f"⚠️ Ошибка сессии: {err}. Перезапуск через 2с...")
-        finally:
-            gc.collect()
-            print("✨ Память процесса очищена.")
-        await asyncio.sleep(2)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+async function saveUser(chatId, env) {
+  if (!env.BOT_KV) return;
+  try {
+    const users = (await env.BOT_KV.get('bot_users', 'json')) || [];
+    if (!users.includes(chatId)) {
+      users.push(chatId);
+      await env.BOT_KV.put('bot_users', JSON.stringify(users));
+    }
+  } catch (e) {}
+}
