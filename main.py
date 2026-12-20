@@ -11,7 +11,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 WORKER_URL = os.environ.get("WORKER_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
 PORT = int(os.environ.get("PORT", 10000))
 
-# Центральное состояние рейна в памяти Render
+# Центральное состояние в памяти Render
 RAIN_STATE = {
     "active": False,
     "status": "Finished",
@@ -26,7 +26,7 @@ rain_monitor_task = None
 ws_connected_event = asyncio.Event()
 
 # =============================================================================
-# ВЕБ-СЕРВЕР AIOHTTP
+# API ЭНДПОИНТЫ СТАТУСА И УПРАВЛЕНИЯ
 # =============================================================================
 
 async def handle_status(request):
@@ -40,7 +40,7 @@ async def handle_status(request):
         "serverTime": int(time.time() * 1000)
     }, headers={
         "Access-Control-Allow-Origin": "*",
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0",
         "Pragma": "no-cache"
     })
 
@@ -69,15 +69,15 @@ async def handle_set_status(request):
         RAIN_STATE["manual_override"] = True
         RAIN_STATE["updated_at"] = now
         if new_active:
+            RAIN_STATE["started_at"] = now
             if RAIN_STATE["amount"] == "0.00":
                 RAIN_STATE["amount"] = "100.00"
-            RAIN_STATE["started_at"] = now
-        logging.info(f"⚙️ [API] Ручной оверрайд статуса: active={new_active}")
+        logging.info(f"⚙️ [API] Ручной оверрайд: active={new_active}")
 
     return web.json_response({"success": True, "state": RAIN_STATE}, headers={"Access-Control-Allow-Origin": "*"})
 
 # =============================================================================
-# ВЕБХУКИ НА CLOUDFLARE WORKER
+# ОТПРАВКА СОБЫТИЙ НА CLOUDFLARE WORKER
 # =============================================================================
 
 async def send_to_worker(event_type, payload_data):
@@ -87,18 +87,18 @@ async def send_to_worker(event_type, payload_data):
         async with ClientSession(timeout=timeout) as session:
             async with session.post(WORKER_URL, json=payload) as resp:
                 if resp.status == 200:
-                    logging.info(f"🚀 [WEBHOOK -> WORKER] Успешно отправлено: {event_type}")
+                    logging.info(f"🚀 [WEBHOOK -> WORKER] Отправлено: {event_type}")
                 else:
-                    logging.warning(f"⚠️ [WEBHOOK -> WORKER] Статус воркера: {resp.status}")
+                    logging.warning(f"⚠️ [WEBHOOK -> WORKER] Код ответа: {resp.status}")
     except Exception as e:
         logging.error(f"❌ [WEBHOOK ERROR]: {e}")
 
 # =============================================================================
-# РЕАКТИВНЫЙ DOM МОНИТОР ОКОНЧАНИЯ РЕЙНА
+# DOM МОНИТОР ОКОНЧАНИЯ РЕЙНА
 # =============================================================================
 
 async def monitor_rain_dom_finish(page, started_at_ms, duration_ms):
-    logging.info("👀 [DOM MONITOR] Наблюдатель за плашкой рейна запущен...")
+    logging.info("👀 [DOM MONITOR] Запуск слежения за элементами рейна...")
     await asyncio.sleep(4)
 
     disappeared_count = 0
@@ -111,7 +111,6 @@ async def monitor_rain_dom_finish(page, started_at_ms, duration_ms):
             if not RAIN_STATE["active"]:
                 break
 
-            # Проверяем наличие надписи рейна в DOM
             is_rain_banner_visible = await page.evaluate('''() => {
                 const elements = Array.from(document.querySelectorAll('button, div, span, a'));
                 return elements.some(el => {
@@ -130,17 +129,16 @@ async def monitor_rain_dom_finish(page, started_at_ms, duration_ms):
 
             if not is_rain_banner_visible:
                 disappeared_count += 1
-                logging.info(f"🔍 [DOM MONITOR] Элемент рейна не найден ({disappeared_count}/2)...")
+                logging.info(f"🔍 [DOM MONITOR] Элемент рейна скрыт ({disappeared_count}/2)...")
                 if disappeared_count >= 2:
-                    logging.info("🏁 [DOM MONITOR] Рейн окончен (баннер пропал из DOM)!")
+                    logging.info("🏁 [DOM MONITOR] Элемент рейна пропал! Завершаем.")
                     await finalize_rain()
                     break
             else:
                 disappeared_count = 0
 
-            # Страховка по максимальному времени
             if time.time() > max_failsafe_time:
-                logging.warning("⚠️ [DOM MONITOR] Страховочный таймаут истек. Финализация.")
+                logging.warning("⚠️ [DOM MONITOR] Превышено максимальное время. Завершаем.")
                 await finalize_rain()
                 break
 
@@ -162,7 +160,7 @@ async def finalize_rain():
     })
 
 # =============================================================================
-# ОБРАБОТКА WEBSOCKET ПАКЕТОВ
+# ОБРАБОТКА WEBSOCKET СОБЫТИЙ
 # =============================================================================
 
 async def handle_ws_frame(frame_text, page):
@@ -179,14 +177,14 @@ async def handle_ws_frame(frame_text, page):
         event_data = raw_json[1] if isinstance(raw_json[1], dict) else {}
         now = int(time.time() * 1000)
 
-        # 1. СТАРТ РЕЙНА
+        # 1. Начат рейн
         if event_type == "chat.rain":
             raw_val = event_data.get("value") or event_data.get("totalValue") or event_data.get("amount") or 0
             formatted_amount = f"{(float(raw_val) / 100):.2f}"
             duration = int(event_data.get("duration") or 180000)
             started_at = int(event_data.get("startedAt") or now)
 
-            logging.info(f"🌧 [WS] СТАРТ РЕЙНА! Сумма: {formatted_amount}$, Длительность: {duration/1000}с")
+            logging.info(f"🌧 [WS] СТАРТ РЕЙНА: {formatted_amount}$")
 
             RAIN_STATE["manual_override"] = False
             RAIN_STATE["active"] = True
@@ -206,7 +204,7 @@ async def handle_ws_frame(frame_text, page):
                 rain_monitor_task.cancel()
             rain_monitor_task = asyncio.create_task(monitor_rain_dom_finish(page, started_at, duration))
 
-        # 2. ДОНАТ (TIP)
+        # 2. Донат (Tip)
         elif event_type in ("chat.rain.tip", "chat.rain.tipped"):
             if not RAIN_STATE["active"]:
                 return
@@ -216,7 +214,7 @@ async def handle_ws_frame(frame_text, page):
             current_val = float(RAIN_STATE["amount"] or 0)
             new_amount = f"{(current_val + tip_val):.2f}"
 
-            logging.info(f"💸 [WS] ДОНАТ В РЕЙН (+{tip_val:.2f}$)! Банк: {new_amount}$")
+            logging.info(f"💸 [WS] ДОНАТ: +{tip_val:.2f}$ | Всего: {new_amount}$")
 
             RAIN_STATE["amount"] = new_amount
             RAIN_STATE["updated_at"] = now
@@ -230,54 +228,49 @@ async def handle_ws_frame(frame_text, page):
         pass
 
 # =============================================================================
-# ПРОХОЖДЕНИЕ CLOUDFLARE TURNSTILE
+# ОПТИМИЗИРОВАННЫЙ ОБХОД CLOUDFLARE TURNSTILE (БЫСТРЫЙ КЛИК)
 # =============================================================================
 
 async def solve_cloudflare(page):
-    """Автоматически решает Turnstile / Cloudflare Challenge"""
-    for attempt in range(40):
+    logging.info("🕵️‍♂️ Ожидание и авторешение Cloudflare Turnstile...")
+    for attempt in range(60):
         try:
             title = await page.title()
-            if "Just a moment" not in title and "Cloudflare" not in title:
-                # Проверяем, есть ли сокет или элементы сайта
-                if ws_connected_event.is_set():
-                    logging.info("✅ [CLOUDFLARE] Успешно пройден! Сайт bandit.camp активен.")
-                    return True
+            # Если сокет сайта уже подключился — капча пройдена
+            if ws_connected_event.is_set():
+                logging.info("✅ [CLOUDFLARE] Целевой WebSocket активен. Капча успешно пройдена!")
+                return True
 
-            logging.info(f"⏳ [CLOUDFLARE] Обнаружена защита Cloudflare ({title}). Попытка решения {attempt+1}/40...")
-
-            # Ищем Turnstile чекбокс во фреймах
+            # 1. Поиск чекбокса во всех фреймах
             for frame in page.frames:
                 try:
-                    checkbox = frame.locator('input[type="checkbox"], .ctp-checkbox-label, #challenge-stage')
+                    checkbox = frame.locator('input[type="checkbox"], .ctp-checkbox-label, #challenge-stage .mark')
                     if await checkbox.count() > 0 and await checkbox.first.is_visible():
-                        logging.info("🎯 [CLOUDFLARE] Найден чекбокс капчи, кликаем...")
-                        await checkbox.first.click(delay=150)
-                        await asyncio.sleep(2)
+                        logging.info("🎯 [CLOUDFLARE] Обнаружен чекбокс капчи. Кликаем по координатам...")
+                        box = await checkbox.first.bounding_box()
+                        if box:
+                            # Клик точно в центр чекбокса во фрейме
+                            await page.mouse.click(box["x"] + box["width"]/2, box["y"] + box["height"]/2)
+                        else:
+                            await checkbox.first.click(delay=100)
+                        await asyncio.sleep(1.5)
                         break
                 except Exception:
                     pass
 
-            # Клик по центру возможного виджета
-            turnstile_div = page.locator('div[class*="turnstile"], #cf-turnstile, iframe[src*="cloudflare"]')
-            if await turnstile_div.count() > 0 and await turnstile_div.first.is_visible():
-                box = await turnstile_div.first.bounding_box()
-                if box:
-                    await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-
         except Exception as e:
-            logging.debug(f"Cloudflare loop error: {e}")
+            logging.debug(f"CF Solver loop error: {e}")
 
-        await asyncio.sleep(2)
+        await asyncio.sleep(1.5)
     return False
 
 # =============================================================================
-# БРАУЗЕР PLAYWRIGHT 24/7
+# ЗАПУСК CHROMIUM С МИНИМАЛЬНЫМ ПОТРЕБЛЕНИЕМ RAM
 # =============================================================================
 
 async def run_playwright():
     async with async_playwright() as p:
-        logging.info("🚀 Запуск Chromium с защитой от детекта...")
+        logging.info("🚀 Запуск Chromium с ограничением RAM (max-old-space-size=128)...")
         browser = await p.chromium.launch(
             headless=True,
             args=[
@@ -287,6 +280,8 @@ async def run_playwright():
                 "--disable-gpu",
                 "--use-gl=swiftshader",
                 "--mute-audio",
+                # Ограничение памяти для V8 движка (важнейший флаг для Render!)
+                "--js-flags=--max-old-space-size=128",
                 "--disable-background-networking",
                 "--disable-default-apps",
                 "--disable-extensions",
@@ -298,52 +293,63 @@ async def run_playwright():
         )
         context = await browser.new_context(
             viewport={"width": 1280, "height": 720},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
         )
 
-        # Скрываем признаки автоматизации
+        # Маскировка под реального пользователя
         await context.add_init_script("""
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             window.chrome = { runtime: {} };
             Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3] });
-            Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+            Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] });
         """)
 
         page = await context.new_page()
 
-        # Блокируем медиа для экономии оперативной памяти (< 200MB)
+        # Блокировка рекламы и тяжелых медиа, но РАЗРЕШЕНИЕ картинок Cloudflare
         async def route_filter(route):
-            if route.request.resource_type in ["image", "media", "font"]:
+            req_url = route.request.url.lower()
+            # Разрешаем картинки для прохождения Turnstile капчи
+            if "challenges.cloudflare" in req_url or "cloudflare.com" in req_url:
+                await route.continue_()
+            # Блокируем медиа-мусор и тяжелые стили на самом сайте
+            elif route.request.resource_type in ["image", "media", "font"]:
                 await route.abort()
             else:
                 await route.continue_()
+
         await page.route("**/*", route_filter)
 
-        # Слушаем WebSockets
+        # Ловим коннект целевого сокета
         def on_websocket(ws):
             logging.info(f"🔌 WebSocket подключен: {ws.url}")
             if "bandit.camp" in ws.url:
                 ws_connected_event.set()
-                logging.info("🎉 [SUCCESS] Подключен целевой сокет bandit.camp!")
+                logging.info("🎉 [SUCCESS] Подключен целевой сокет api.bandit.camp!")
             ws.on("framereceived", lambda payload: asyncio.create_task(handle_ws_frame(payload, page)))
 
         page.on("websocket", on_websocket)
 
-        logging.info("🌐 Переход на сайт bandit.camp...")
+        logging.info("🌐 Открытие bandit.camp...")
         try:
+            # Ожидаем только DOM (domcontentloaded) - экономит время и ресурсы
             await page.goto("https://bandit.camp/", wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
-            logging.warning(f"Goto note: {e}")
+            logging.warning(f"Goto warning: {e}")
 
-        # Проходим Cloudflare
+        # Прохождение капчи
         await solve_cloudflare(page)
 
-        # Бесконечный цикл поддержания активности
+        # Постоянный легкий пинг вкладки (раз в 150 секунд очищаем кэш памяти браузера)
+        cleanup_timer = time.time() + 150
         while True:
-            await asyncio.sleep(60)
+            await asyncio.sleep(10)
             try:
-                # Легкий пинг страницы без нагрузки на CPU
                 await page.evaluate("1 + 1")
+                # Ручная очистка неиспользуемой памяти в Chromium
+                if time.time() > cleanup_timer:
+                    await page.evaluate("window.gc && window.gc()")
+                    cleanup_timer = time.time() + 150
             except Exception:
                 pass
 
@@ -361,7 +367,7 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logging.info(f"🌍 Веб-сервер активен на порту {PORT}")
+    logging.info(f"🌍 Веб-сервер запущен на порту {PORT}")
 
     await run_playwright()
 
