@@ -15,6 +15,7 @@ from playwright_stealth import stealth_async
 PORT = int(os.environ.get("PORT", 10000))
 WORKER_URL = os.environ.get("WORKER_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
 TARGET_URL = "https://bandit.camp"
+PROFILE_DIR = "/app/chrome_profile"
 
 last_internal_health_check = time.time()
 cleanup_after_rain_at = None
@@ -40,7 +41,10 @@ def watchdog_monitor():
             print(f"🚨 [WATCHDOG] Зависание на {int(elapsed)}с (>150с). Перезапуск контейнера...")
             os._exit(1)
 
-# ================= ОТПРАВКА ВОРКЕРУ =================
+# ================= МГНОВЕННАЯ ОТПРАВКА ВОРКЕРУ =================
+# Держим сессию открытой (HTTP Keep-Alive), чтобы не тратить время на TLS рукопожатия
+http_opener = urllib.request.build_opener(urllib.request.HTTPHandler)
+
 def send_to_worker_sync(payload_data):
     try:
         data_bytes = json.dumps(payload_data).encode("utf-8")
@@ -49,12 +53,13 @@ def send_to_worker_sync(payload_data):
             data=data_bytes,
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "bc-sniffer/2.0"
+                "User-Agent": "bc-sniffer/2.0",
+                "Connection": "keep-alive"
             },
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            print(f"🚀 [ВОРКЕР] Отправлено! Код: {resp.status}")
+        with http_opener.open(req, timeout=5) as resp:
+            print(f"🚀 [ВОРКЕР] Отправлено мгновенно! Код: {resp.status}")
     except Exception as err:
         print(f"❌ [ВОРКЕР] Ошибка отправки: {err}")
 
@@ -63,12 +68,10 @@ async def route_filter(route):
     req = route.request
     url_lower = req.url.lower()
 
-    # Обязательно пропускаем служебные запросы Cloudflare
     if any(k in url_lower for k in ["cloudflare", "challenges", "turnstile", "cdn-cgi"]):
         await route.continue_()
         return
 
-    # Отсекаем всё тяжелое ради удержания ОЗУ < 512 МБ
     if req.resource_type in ["image", "media", "font"]:
         await route.abort()
     else:
@@ -78,14 +81,18 @@ async def route_filter(route):
 async def run_session():
     global last_internal_health_check, cleanup_after_rain_at
 
-    print("🚀 Старт новой сессии Chromium...")
+    print("🚀 Старт сессии Chromium (с постоянным профилем)...")
     session_start_time = time.time()
     cleanup_after_rain_at = None
     last_internal_health_check = time.time()
     ws_connected_event = asyncio.Event()
 
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
+        # Запуск с постоянным профилем: сохраняет cf_clearance куки навсегда!
+        context = await p.chromium.launch_persistent_context(
+            user_data_dir=PROFILE_DIR,
             headless=True,
             args=[
                 "--no-sandbox",
@@ -95,7 +102,6 @@ async def run_session():
                 "--disable-webgl",
                 "--disable-3d-apis",
                 "--mute-audio",
-                "--no-first-run",
                 "--disable-background-networking",
                 "--disable-default-apps",
                 "--disable-extensions",
@@ -103,20 +109,17 @@ async def run_session():
                 "--disable-translate",
                 "--js-flags=--max-old-space-size=128",
                 "--window-size=1280,720"
-            ]
-        )
-        
-        context = await browser.new_context(
+            ],
             viewport={"width": 1280, "height": 720},
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
             locale="en-US"
         )
-        
-        page = await context.new_page()
-        await stealth_async(page)
-        page.set_default_timeout(25000)
 
-        # ⚡ УСКОРЕНИЕ CPU: отключаем все CSS-анимации и переходы
+        page = context.pages[0] if context.pages else await context.new_page()
+        await stealth_async(page)
+        page.set_default_timeout(15000)
+
+        # Отключаем CSS-анимации для разгрузки процессора
         await page.add_init_script("""
             const disableAnimations = () => {
                 const style = document.createElement('style');
@@ -133,11 +136,10 @@ async def run_session():
 
         await page.route("**/*", route_filter)
 
-        # Перехват WebSocket
         def on_websocket(ws):
             if "bandit.camp" in ws.url:
                 print(f"📡 WebSocket подключен: {ws.url}")
-                ws_connected_event.set()  # Сигнал: сайт готов, сокет на связи!
+                ws_connected_event.set()
 
                 def on_frame(payload):
                     global cleanup_after_rain_at, last_internal_health_check
@@ -197,58 +199,45 @@ async def run_session():
         last_internal_health_check = time.time()
 
         try:
-            await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
+            await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=40000)
         except Exception as e:
             if "Timeout" in str(e):
                 print("⚠️ Таймаут page.goto, продолжаем...")
             else:
                 raise e
 
-        # ================= БЫСТРЫЙ ВХОД =================
-        print("🔍 Ожидание входа (WebSocket или снятие Cloudflare)...")
-
-        for attempt in range(1, 41):
+        # БЫСТРЫЙ ВХОД (1 секунда на итерацию)
+        print("🔍 Ожидание входа...")
+        for attempt in range(1, 35):
             last_internal_health_check = time.time()
 
-            # 1. Если WebSocket уже пойман — вход 100% успешен, мгновенно выходим из ожидания
             if ws_connected_event.is_set():
-                print(f"⚡ Вход подтвержден по открытому WebSocket! (на попытке {attempt})")
+                print(f"⚡ Вход подтвержден по открытому WebSocket! (попытка {attempt})")
                 break
 
             try:
                 title = await page.title()
-                
-                # 2. Если заголовок сменился с Cloudflare на сам сайт — сокет откроется через мгновение
                 if "Just a moment" not in title and "Cloudflare" not in title and "bandit" in title.lower():
-                    print(f"✅ Страница сайта открыта ('{title}'). Ожидаем сокет...")
                     try:
-                        # Ждем сокет максимум 10 секунд
-                        await asyncio.wait_for(ws_connected_event.wait(), timeout=10)
-                        print("⚡ WebSocket успешно активен!")
+                        await asyncio.wait_for(ws_connected_event.wait(), timeout=5)
                         break
                     except asyncio.TimeoutError:
                         pass
 
-                # 3. Если еще висит Cloudflare — пробуем нажать Turnstile
                 if "Just a moment" in title or "Cloudflare" in title:
-                    print(f"📄 [{attempt}/40] Cloudflare активен. Проверяем наличие Turnstile...")
-                    for ifr in page.frames:
-                        if "challenges.cloudflare.com" in ifr.url or "turnstile" in ifr.url:
-                            # Пробуем быстро кликнуть по центру фрейма
-                            el = await page.query_selector("iframe[src*='challenges.cloudflare.com']")
-                            if el:
-                                box = await el.bounding_box()
-                                if box and box["width"] > 50:
-                                    print("👆 Клик по координатам чекбокса Turnstile...")
-                                    await page.mouse.click(box["x"] + 28, box["y"] + (box["height"] / 2))
-                                    break
+                    el = await page.query_selector("iframe[src*='challenges.cloudflare.com']")
+                    if el:
+                        box = await el.bounding_box()
+                        if box and box["width"] > 50:
+                            print("👆 Клик по Turnstile...")
+                            await page.mouse.click(box["x"] + 28, box["y"] + (box["height"] / 2))
             except Exception:
                 pass
 
-            await asyncio.sleep(2)
+            await asyncio.sleep(1)
 
         if not ws_connected_event.is_set():
-            raise RuntimeError("Таймаут: WebSocket не подключился за отведенное время.")
+            raise RuntimeError("Таймаут: сокет не подключился.")
 
         print("🎯 Сниффер полностью готов и слушает чат 24/7.")
 
@@ -257,26 +246,26 @@ async def run_session():
             await asyncio.sleep(30)
             last_internal_health_check = time.time()
 
+            # ИСПРАВЛЕНИЕ: нативная проверка V8 без конфликтующего asyncio.wait_for
             try:
-                res = await asyncio.wait_for(page.evaluate("1 + 1"), timeout=15)
+                res = await page.evaluate("1 + 1")
                 if res != 2:
                     raise RuntimeError("JS V8 check failed")
             except Exception as e:
                 print(f"⚠️ Ошибка проверки движка: {e}")
                 raise e
 
-            # Окно тишины (2.5 мин после рейна)
+            # Окно тишины (2.5 мин после окончания рейна)
             if cleanup_after_rain_at and time.time() >= cleanup_after_rain_at:
                 print("✨ Окно тишины (2.5 мин после рейна). Плановый перезапуск ОЗУ...")
                 break
 
-            # Защита от деградации памяти
+            # Защита от деградации памяти (каждые 2.5 часа)
             if time.time() - session_start_time > 9000:
                 print("⏰ Достигнут лимит 9000с. Плановый перезапуск...")
                 break
 
         await context.close()
-        await browser.close()
 
 # ================= ТОЧКА ВХОДА =================
 async def main():
@@ -287,11 +276,11 @@ async def main():
         try:
             await run_session()
         except Exception as err:
-            print(f"⚠️ Ошибка сессии: {err}. Перезапуск через 10с...")
+            print(f"⚠️ Ошибка сессии: {err}. Перезапуск через 2с...")
         finally:
             gc.collect()
-            print("✨ Память процесса очищена (gc.collect).")
-        await asyncio.sleep(10)
+            print("✨ Память процесса очищена.")
+        await asyncio.sleep(2)
 
 if __name__ == "__main__":
     asyncio.run(main())
