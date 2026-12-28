@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/playwright/python:v1.42.0-jammy
+FROM mcr.microsoft.com/playwright/python:v1.48.0-jammy
 
 ENV PYTHONUNBUFFERED=1
 
@@ -8,7 +8,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 RUN playwright install chromium firefox webkit
 
-COPY main.py .
+COPY main.py stealth.py ./
 
 EXPOSE 10000
 
