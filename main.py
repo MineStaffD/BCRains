@@ -19,7 +19,7 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf9"
+CODE_VERSION = "2026.12.28-cf10"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
@@ -424,14 +424,25 @@ CF_TITLE_MARKERS = (
 )
 
 async def _cf_present(page):
-    """Блокировка активна по признакам страницы-челленджа, а не по любому iframe Turnstile."""
+    """Блокировка активна по признакам страницы-челленджа, а не по любому iframe Turnstile.
+
+    Важно: после прохода CF `#challenge-stage` может остаться в DOM, а SPA уже
+    работает и сокет игры подключён. Поэтому решает заголовок, а не наличие div.
+    """
     try:
+        with state_lock:
+            ws_ok = METRICS.get("ws_connected")
         title = await asyncio.wait_for(page.title(), timeout=3)
         low = title.lower()
         if any(x in low for x in CF_TITLE_MARKERS):
             return True
-        if "#challenge-stage" in page.url or "/cdn-cgi/challenge-platform" in page.url:
+        if ws_ok:
+            return False
+        if "/cdn-cgi/challenge-platform" in page.url or "#challenge-stage" in page.url:
             return True
+        # Заголовок не челленджевый и не пустой — страница уже настоящая
+        if title.strip():
+            return False
         if await asyncio.wait_for(page.locator('#challenge-stage').count(), timeout=3) > 0:
             return True
         return False
@@ -566,7 +577,16 @@ async def _bypass_cloudflare(page):
             with state_lock:
                 METRICS["cf_detected"] = False
             mode = "кликом" if has_widget else "автоматически"
-            log.info(f"🛡 [CF] Капча пройдена {mode} ✅ (попыток: {attempt})")
+            log.info(f"🛡 [CF] Капча пройдена {mode} ✅ (попыток: {attempt}, прошло {int(time.time() - (deadline - CF_BUDGET))}с)")
+            return True
+
+        # Сокет игры подключился — челлендж фактически позади, даже если титул/URL отстают
+        with state_lock:
+            ws_ok = METRICS.get("ws_connected")
+        if ws_ok:
+            with state_lock:
+                METRICS["cf_detected"] = False
+            log.info(f"🛡 [CF] Сокет игры подключён — челлендж пройден ✅ (попыток: {attempt})")
             return True
 
         note = "виджет есть" if has_widget else "виджета нет"
@@ -792,6 +812,13 @@ async def session_loop(page):
                     METRICS["page_title"] = title
                 low = title.lower()
                 if any(x in low for x in CF_TITLE_MARKERS):
+                    with state_lock:
+                        ws_live = METRICS.get("ws_connected")
+                    if ws_live:
+                        # Игра уже шлёт данные, а титул завис от челленджа — не трогаем страницу
+                        with state_lock:
+                            METRICS["cf_detected"] = False
+                        continue
                     with state_lock:
                         METRICS["cf_detected"] = True
                     if await bypass_cloudflare(page):
