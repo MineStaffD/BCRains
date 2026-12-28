@@ -19,7 +19,7 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf12"
+CODE_VERSION = "2026.12.28-cf13"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
@@ -70,6 +70,7 @@ METRICS = {
     "last_game_frame_time": 0,
     "last_any_frame_time": 0,
     "sockets": {},
+    "foreign_ws_time": 0,
     "cf_bypass_active": False
 }
 
@@ -101,6 +102,12 @@ def parse_scrap(val):
 def is_cf_socket(url):
     u = (url or "").lower()
     return any(x in u for x in ("challenges.cloudflare.com", "turnstile", "challenge-platform"))
+
+GAME_WS_HINT = "api.bandit.camp"
+
+def is_game_socket(url):
+    """Игровой сокет bandit.camp. Intercom/аналитика — посторонний шум."""
+    return GAME_WS_HINT in (url or "").lower()
 
 def register_socket(url):
     """Регистрирует сокет в диагностике (ограничено 25 записями)."""
@@ -806,6 +813,7 @@ async def session_loop(page):
             METRICS["page_reloads"] += 1
             METRICS["last_game_frame_time"] = 0
             METRICS["last_any_frame_time"] = 0
+            METRICS["foreign_ws_time"] = 0
             METRICS["ws_connected"] = False
 
         log.info("Открытие bandit.camp...")
@@ -878,6 +886,36 @@ async def session_loop(page):
                 else:
                     mem_over = 0
 
+            # 2.5. Игровой сокет: посторонние (Intercom и т.п.) не считаются.
+            # Если посторонний подключился, а api.bandit.camp нет — сразу
+            # перезагружаем страницу; если игровой не появился за 45с — тоже.
+            with state_lock:
+                ws_live = METRICS.get("ws_connected")
+                foreign_t = METRICS.get("foreign_ws_time", 0)
+                cf_busy = METRICS.get("cf_detected") or METRICS.get("cf_bypass_active")
+            if not ws_live and not cf_busy:
+                foreign_new = foreign_t > load_time
+                if (foreign_new and now - foreign_t >= 3) or (now - load_time > 45):
+                    silent_reloads += 1
+                    with state_lock:
+                        METRICS["silent_reloads"] += 1
+                        METRICS["last_any_frame_time"] = 0
+                        METRICS["last_game_frame_time"] = 0
+                        METRICS["foreign_ws_time"] = 0
+                    if silent_reloads >= MAX_SILENT_RELOADS:
+                        raise RuntimeError(
+                            f"Игровой сокет не подключается после {silent_reloads} перезагрузок — перезапуск браузера"
+                        )
+                    reason = "подключился посторонний сокет" if foreign_new else "игровой сокет не появился"
+                    log.warning(f"🔌 {reason} — перезагрузка страницы ({silent_reloads}/{MAX_SILENT_RELOADS})...")
+                    try:
+                        await page.reload(wait_until="domcontentloaded", timeout=LOAD_TIMEOUT)
+                        load_time = time.time()
+                        mem_over = 0
+                        continue
+                    except Exception as e:
+                        raise RuntimeError(f"Перезагрузка не удалась: {e}")
+
             # 3. Контроль тишины: живой сокет = любой кадр, не только рейн (heartbeat)
             with state_lock:
                 last_any = METRICS["last_any_frame_time"]
@@ -938,6 +976,15 @@ async def run_single_session():
                     log.info(f"🛡 [CF] Сокет капчи: {url[:80]}")
                     with state_lock:
                         METRICS["cf_detected"] = True
+                    return
+
+                if not is_game_socket(url):
+                    # Intercom и прочая аналитика: раньше такой сокет выставлял
+                    # ws_connected=True и обновлял last_any_frame_time, из-за чего
+                    # мёртвый api.bandit.camp выглядел живым и рейны пропускались.
+                    log.info(f"🔌 Посторонний сокет (игнорируем): {url[:70]}")
+                    with state_lock:
+                        METRICS["foreign_ws_time"] = time.time()
                     return
 
                 log.info(f"WebSocket подключен: {url}")
