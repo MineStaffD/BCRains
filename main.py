@@ -1,5 +1,4 @@
 import os
-import sys
 import gc
 import json
 import time
@@ -17,6 +16,13 @@ WORKER_WEBHOOK_URL = os.getenv("WORKER_WEBHOOK_URL", "https://mybcbot.minestaffd
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onrender.com")
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
+
+CODE_VERSION = "2026.12.28-hardened"
+HOME_URL = "https://bandit.camp"
+LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
+SILENCE_LIMIT = 90            # тишина игрового сокета до мягкой перезагрузки, сек
+MAX_SILENT_RELOADS = 3        # столько перезагрузок подряд -> полный перезапуск браузера
+MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "330"))  # порог памяти Chromium: 512 МБ Free минус Flask+Python
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,9 +54,18 @@ METRICS = {
     "last_rain_amount": 0.0,
     "browser_restarts": 0,
     "page_reloads": 0,
+    "silent_reloads": 0,
+    "sessions_total": 0,
     "cf_detected": False,
     "page_title": "Инициализация...",
-    "last_error": "Нет"
+    "last_error": "Нет",
+    # диагностика игрового сокета
+    "game_ws_url": "Нет подключения",
+    "game_frames_total": 0,
+    "last_game_frame_time": 0,
+    "last_any_frame_time": 0,
+    "sockets": {},
+    "cf_bypass_active": False
 }
 state_lock = threading.Lock()
 
@@ -64,6 +79,21 @@ def parse_scrap(val):
         return round(f / 100.0, 2)
     except Exception:
         return 0.0
+
+def is_cf_socket(url):
+    u = (url or "").lower()
+    return any(x in u for x in ("challenges.cloudflare.com", "turnstile", "challenge-platform"))
+
+def register_socket(url):
+    """Регистрирует сокет в диагностике (ограничено 25 записями)."""
+    with state_lock:
+        info = METRICS["sockets"].get(url)
+        if info is None:
+            if len(METRICS["sockets"]) >= 25:
+                METRICS["sockets"].pop(next(iter(METRICS["sockets"])), None)
+            info = {"frames": 0, "rain_events": 0, "connected_at": int(time.time()), "last_frame": None}
+            METRICS["sockets"][url] = info
+        return info
 
 # ==================== FLASK API ====================
 app = Flask(__name__)
@@ -88,18 +118,37 @@ def get_info():
         uptime_str = f"{hours}ч {minutes}м {seconds}с"
 
         last_frame_ago = round(now - METRICS["last_frame_time"], 1) if METRICS["last_frame_time"] > 0 else -1
+        last_game_ago = round(now - METRICS["last_game_frame_time"], 1) if METRICS["last_game_frame_time"] > 0 else -1
+
+        sockets = []
+        for url, info in METRICS["sockets"].items():
+            sockets.append({
+                "url": url,
+                "frames": info["frames"],
+                "rain_events": info["rain_events"],
+                "last_frame_ago_sec": round(now - info["last_frame"], 1) if info["last_frame"] else -1,
+                "is_cloudflare": is_cf_socket(url)
+            })
+        sockets.sort(key=lambda s: s["frames"], reverse=True)
 
         diag = {
+            "code_version": CODE_VERSION,
             "uptime": uptime_str,
             "uptime_seconds": uptime_sec,
             "ws_connected": METRICS["ws_connected"],
             "ws_url": METRICS["ws_url"],
             "ws_frames_total": METRICS["ws_frames_total"],
             "last_frame_ago_sec": last_frame_ago,
+            "game_ws_url": METRICS["game_ws_url"],
+            "game_frames_total": METRICS["game_frames_total"],
+            "last_game_frame_ago_sec": last_game_ago,
+            "sockets": sockets,
             "cf_detected": METRICS["cf_detected"],
             "page_title": METRICS["page_title"],
             "browser_restarts": METRICS["browser_restarts"],
             "page_reloads": METRICS["page_reloads"],
+            "silent_reloads": METRICS["silent_reloads"],
+            "sessions_total": METRICS["sessions_total"],
             "last_error": METRICS["last_error"],
             "rain_active": RAIN_STATE["active"],
             "rain_amount": RAIN_STATE["amount"],
@@ -174,8 +223,12 @@ def handle_rain_start(data):
         raw_val = data.get("value") or data.get("amount", 0)
         amount = parse_scrap(raw_val)
 
-        raw_dur = data.get("duration", 180000)
+        try:
+            raw_dur = float(data.get("duration", 180000))
+        except Exception:
+            raw_dur = 180000.0
         duration = int(raw_dur / 1000) if raw_dur > 1000 else int(raw_dur)
+        duration = max(30, min(duration, 1800))
 
         RAIN_STATE["active"] = True
         RAIN_STATE["status"] = "Active"
@@ -191,6 +244,8 @@ def handle_rain_start(data):
 
 def handle_rain_tip(data):
     with state_lock:
+        if not RAIN_STATE["active"]:
+            return
         raw_tip = data.get("value") or data.get("amount", 0)
         tip_amount = parse_scrap(raw_tip)
         RAIN_STATE["amount"] = round(RAIN_STATE["amount"] + tip_amount, 2)
@@ -212,213 +267,509 @@ def handle_rain_finish():
     send_to_worker("finish", {"amount": final_amount})
 
 # ==================== ПАРСЕР WEBSOCKET ====================
-def parse_ws_payload(payload):
-    try:
-        if not any(k in payload for k in ["chat.rain", "rain.finished", "rain.finish", "rain.end"]):
-            return
-
-        if payload.startswith("a["):
-            items = json.loads(payload[1:])
-            for item in items:
-                if isinstance(item, str):
-                    try:
-                        parsed = json.loads(item)
-                    except Exception:
-                        parsed = [item]
-                else:
-                    parsed = item
-                _dispatch_event(parsed)
-        elif payload.startswith("{"):
-            data = json.loads(payload)
-            if "a" in data and isinstance(data["a"], list):
-                _dispatch_event(data["a"])
-            elif "event" in data:
-                _dispatch_event([data.get("event"), data.get("data", {})])
-        elif payload.startswith("["):
-            _dispatch_event(json.loads(payload))
-    except Exception as e:
-        log.debug(f"Ошибка парсинга кадра: {e}")
-
-def _dispatch_event(parsed):
-    if not isinstance(parsed, list) or len(parsed) == 0:
+def _collect_events(obj, out, depth=0):
+    """Собирает пары (event, data) из кадра любого формата. Только события с 'rain'."""
+    if depth > 6 or obj is None:
         return
-    event_name = str(parsed[0]).strip()
-    event_data = parsed[1] if len(parsed) > 1 and isinstance(parsed[1], dict) else {}
 
-    if event_name == "chat.rain":
-        handle_rain_start(event_data)
-    elif event_name in ("chat.rain.tip", "chat.rain.tipped"):
-        handle_rain_tip(event_data)
-    elif event_name in ("chat.rain.finished", "chat.rain.finish", "chat.rain.end", "chat.rain.ended"):
-        handle_rain_finish()
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s[:1] in ("[", "{"):
+            try:
+                _collect_events(json.loads(s), out, depth + 1)
+            except Exception:
+                pass
+        return
+
+    if isinstance(obj, list):
+        if obj and isinstance(obj[0], str) and "rain" in obj[0].lower():
+            out.append((obj[0].strip(), obj[1] if len(obj) > 1 and isinstance(obj[1], dict) else {}))
+            return
+        # SignalR-вариант: [invocationIdOrSeq, "chat.rain", {...}]
+        if len(obj) > 2 and isinstance(obj[1], str) and "rain" in obj[1].lower():
+            out.append((obj[1].strip(), obj[2] if isinstance(obj[2], dict) else {}))
+            return
+        for item in obj:
+            _collect_events(item, out, depth + 1)
+        return
+
+    if isinstance(obj, dict):
+        ev = obj.get("event")
+        if isinstance(ev, str) and "rain" in ev.lower():
+            data = obj.get("data")
+            out.append((ev.strip(), data if isinstance(data, dict) else {}))
+            return
+        for key in ("a", "messages", "msg", "data", "event", "arguments"):
+            if key in obj:
+                _collect_events(obj[key], out, depth + 1)
+
+def parse_ws_payload(payload):
+    """Возвращает список найденных событий [ (name, data), ... ]"""
+    out = []
+    text = payload
+    if text.startswith("a["):
+        text = text[1:]
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return out
+    _collect_events(obj, out)
+    return out
+
+def handle_ws_frame(payload, ws_url):
+    """Разбирает кадр и применяет найденные рейн-события. Возвращает количество."""
+    events = parse_ws_payload(payload)
+    hits = 0
+    for name, data in events:
+        lowered = name.lower()
+        if lowered in ("chat.rain", "chat.rain.start", "chat.rain.started"):
+            handle_rain_start(data)
+        elif lowered in ("chat.rain.tip", "chat.rain.tipped", "chat.rain.added"):
+            handle_rain_tip(data)
+        elif lowered in ("chat.rain.finished", "chat.rain.finish", "chat.rain.end",
+                         "chat.rain.ended", "rain.finish", "rain.finished"):
+            handle_rain_finish()
+        else:
+            continue
+        hits += 1
+
+    if hits and ws_url:
+        with state_lock:
+            sock = METRICS["sockets"].get(ws_url)
+            if sock:
+                sock["rain_events"] += hits
+            METRICS["game_ws_url"] = ws_url
+            METRICS["game_frames_total"] += hits
+            METRICS["last_game_frame_time"] = time.time()
+    return hits
 
 # ==================== ПРЕДОХРАНИТЕЛЬ ====================
 async def watchdog_loop():
     while True:
         await asyncio.sleep(2)
+        finished_amount = None
         with state_lock:
             if RAIN_STATE["active"] and not RAIN_STATE["manualOverride"]:
                 started = RAIN_STATE.get("startedAt")
                 duration = RAIN_STATE.get("duration", 180)
                 if started:
                     elapsed = (time.time() * 1000 - started) / 1000.0
-                    if elapsed > (duration + 10):
-                        log.warning(f"[Watchdog] Время вышло ({elapsed:.0f}с > {duration}с). Завершаем.")
+                    # Живой сокет подтверждает рейн: не убиваем раньше времени
+                    prev = METRICS["last_game_frame_time"]
+                    live = (time.time() - prev) < 60 if prev > 0 else False
+                    grace = (duration * 2 + 30) if live else (duration + 10)
+                    if elapsed > grace:
+                        log.warning(f"[Watchdog] Время вышло ({elapsed:.0f}с > {grace:.0f}с). Завершаем.")
                         RAIN_STATE["active"] = False
                         RAIN_STATE["status"] = "Finished"
-                        send_to_worker("finish", {"amount": RAIN_STATE["amount"]})
+                        finished_amount = RAIN_STATE["amount"]
+        if finished_amount is not None:
+            send_to_worker("finish", {"amount": finished_amount})
 
-# ==================== БЫСТРЫЙ ОБХОД CLOUDFLARE ====================
-async def bypass_cloudflare(page):
-    with state_lock:
-        METRICS["cf_detected"] = True
-    log.info("🛡 [CF] Попытка прожатия Cloudflare Turnstile...")
-    for _ in range(4):
-        await asyncio.sleep(1.2)
+# ==================== ОБХОД CLOUDFLARE ====================
+TURNSTILE_SELECTORS = (
+    'input[type="checkbox"]',
+    'label.ctp-checkbox-label',
+    '#challenge-stage input',
+    '.cb-lb input',
+    'div[role="checkbox"]',
+)
+
+async def _cf_present(page):
+    """Блокировка считается активной по заголовку/странице челленджа, а не по любому iframe Turnstile на сайте."""
+    try:
+        low = (await page.title()).lower()
+        if any(x in low for x in ("just a moment", "attention required")):
+            return True
+        if "#challenge-stage" in page.url or "/cdn-cgi/challenge-platform" in page.url:
+            return True
+        if await page.locator('#challenge-stage').count() > 0:
+            return True
+        body = await page.locator("body").inner_text(timeout=2000)
+        return "проверк" in body.lower() or "verifying you are human" in body.lower() or "checking your browser" in body.lower()
+    except Exception:
+        return True
+
+async def _find_turnstile_box(page):
+    frames = page.locator('iframe[src*="challenges.cloudflare.com"], iframe[src*="challenge-platform"]')
+    try:
+        count = await frames.count()
+    except Exception:
+        return None
+    for i in range(count):
         try:
-            for frame in page.frames:
-                if any(x in frame.url for x in ["challenge", "turnstile", "cloudflare"]):
-                    target = frame.locator('input[type="checkbox"], #challenge-stage, .ctp-checkbox-label')
-                    if await target.count() > 0:
-                        log.info("🛡 [CF] Чекбокс найден! Кликаем...")
-                        await target.first.click(force=True, timeout=1500)
-                        return True
-
-            iframes = page.locator('iframe[src*="challenge"], iframe[src*="turnstile"], iframe[src*="cloudflare"]')
-            count = await iframes.count()
-            for i in range(count):
-                box = await iframes.nth(i).bounding_box()
-                if box and box['width'] >= 90 and box['height'] >= 35:
-                    await page.mouse.click(box['x'] + 30, box['y'] + (box['height'] / 2))
-                    return True
+            box = await frames.nth(i).bounding_box()
+            if box and box["width"] >= 90 and 35 <= box["height"] <= 220:
+                return box
         except Exception:
             pass
-    return False
+    return None
 
-# ==================== РАБОЧАЯ СЕССИЯ PLAYWRIGHT ====================
-async def run_single_session():
-    """Один жизненный цикл браузера. Если что-то пойдет не так — супервизор перезапустит сессию"""
-    os.makedirs(USER_DATA_DIR, exist_ok=True)
-
-    async with async_playwright() as p:
-        context = await p.chromium.launch_persistent_context(
-            user_data_dir=USER_DATA_DIR,
-            headless=True,
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 720},
-            args=[
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
-                '--disable-dev-shm-usage',
-                '--disable-gpu',
-                '--use-gl=swiftshader',
-                '--disable-blink-features=AutomationControlled',
-                '--js-flags=--max-old-space-size=128'
-            ]
-        )
-
-        page = context.pages[0] if context.pages else await context.new_page()
-        await stealth_async(page)
-
-        async def route_filter(route):
-            url = route.request.url.lower()
-            if "intercom" in url or "nexus-websocket" in url:
-                await route.abort()
-                return
-            if "cloudflare.com" in url or "cdn-cgi" in url or "turnstile" in url:
-                await route.continue_()
-                return
-            if route.request.resource_type in ["image", "media", "font"]:
-                await route.abort()
-                return
-            await route.continue_()
-
-        await page.route("**/*", route_filter)
-
-        def on_websocket(ws):
-            log.info(f"WebSocket подключен: {ws.url}")
-            with state_lock:
-                METRICS["ws_connected"] = True
-                METRICS["ws_url"] = ws.url
-
-            if "challenges.cloudflare.com" in ws.url:
-                log.warning("🛡 [CF] Обнаружен сокет Cloudflare!")
-                asyncio.create_task(bypass_cloudflare(page))
-
-            def on_frame(payload):
-                with state_lock:
-                    METRICS["ws_frames_total"] += 1
-                    METRICS["last_frame_time"] = time.time()
-
-                if isinstance(payload, bytes):
+async def _bypass_cloudflare(page):
+    """Прожатие Turnstile: клик по чекбоксу внутри фрейма капчи, затем координатный фолбэк."""
+    log.info("🛡 [CF] Попытка прожатия Cloudflare Turnstile...")
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        try:
+            for frame in page.frames:
+                furl = (frame.url or "").lower()
+                if not any(x in furl for x in ("challenges.cloudflare.com", "challenge-platform", "turnstile", "cdn-cgi")):
+                    continue
+                for sel in TURNSTILE_SELECTORS:
+                    loc = frame.locator(sel)
                     try:
-                        payload = payload.decode('utf-8', errors='ignore')
-                    except Exception:
-                        return
-                parse_ws_payload(payload)
-
-            ws.on("framereceived", on_frame)
-            ws.on("close", lambda: log.warning(f"WebSocket отключен: {ws.url}"))
-
-        page.on("websocket", on_websocket)
-
-        while True:
-            try:
-                log.info("Открытие bandit.camp...")
-                with state_lock:
-                    METRICS["page_reloads"] += 1
-                
-                await page.goto("https://bandit.camp", wait_until="domcontentloaded", timeout=40000)
-                log.info("Страница загружена. Сниффер слушает события...")
-
-                # Оптимизируем рендеринг БЕЗ удаления элементов React
-                await page.add_style_tag(content="* { text-shadow: none !important; box-shadow: none !important; }")
-
-                while True:
-                    await asyncio.sleep(10)
-                    now = time.time()
-
-                    # 1. Считываем заголовок
-                    try:
-                        title = await page.title()
-                        with state_lock:
-                            METRICS["page_title"] = title
-                        
-                        if "just a moment" in title.lower() or "cloudflare" in title.lower():
-                            await bypass_cloudflare(page)
-                        else:
+                        if await loc.count() == 0:
+                            continue
+                        await loc.first.click(timeout=2500, force=True)
+                        log.info(f"🛡 [CF] Клик по чекбоксу '{sel}' внутри фрейма капчи.")
+                        await asyncio.sleep(2.5)
+                        if not await _cf_present(page):
                             with state_lock:
                                 METRICS["cf_detected"] = False
+                            log.info("🛡 [CF] Капча пройдена ✅")
+                            return True
                     except Exception:
-                        pass
+                        continue
 
-                    # 2. АНТИ-ЗАВИСАНИЕ (Watchdog тишины 120 секунд)
-                    last_seen = METRICS["last_frame_time"]
-                    if last_seen > 0 and (now - last_seen) > 120:
-                        log.warning(f"⚠️ Нет пакетов сокета более 120с. Мягкая перезагрузка страницы...")
-                        break
+            box = await _find_turnstile_box(page)
+            if box:
+                x = box["x"] + 30
+                y = box["y"] + (box["height"] / 2)
+                await page.mouse.move(x, y, steps=8)
+                await asyncio.sleep(0.2)
+                await page.mouse.click(x, y)
+                log.info("🛡 [CF] Координатный клик по iframe капчи.")
+                await asyncio.sleep(2.5)
+                if not await _cf_present(page):
+                    with state_lock:
+                        METRICS["cf_detected"] = False
+                    log.info("🛡 [CF] Капча пройдена ✅")
+                    return True
+        except Exception as e:
+            log.debug(f"[CF] Ошибка попытки: {e}")
+        await asyncio.sleep(1.5)
 
-                    gc.collect()
+    log.warning("🛡 [CF] Капча не прожата за 25с.")
+    return False
 
-            except Exception as e:
-                log.error(f"Ошибка в цикле страницы: {e}")
+async def bypass_cloudflare(page):
+    """Единая точка входа: не даём двум обходам капчи (цикл + сокет) работать одновременно."""
+    with state_lock:
+        if METRICS["cf_bypass_active"]:
+            return False
+        METRICS["cf_bypass_active"] = True
+    try:
+        return await _bypass_cloudflare(page)
+    finally:
+        with state_lock:
+            METRICS["cf_bypass_active"] = False
+
+# ==================== БРАУЗЕР ====================
+BASE_ARGS = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--use-gl=swiftshader',
+    '--disable-blink-features=AutomationControlled',
+    '--js-flags=--max-old-space-size=96',
+    '--disable-extensions',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--mute-audio',
+    '--window-size=1280,720',
+    '--disable-features=Translate,MediaRouter,OptimizationHints',
+]
+
+def cleanup_profile_locks():
+    """Убирает lock-файлы профиля: после падения Chromium они блокируют запуск."""
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
+        path = os.path.join(USER_DATA_DIR, name)
+        try:
+            if os.path.islink(path) or os.path.isfile(path):
+                os.remove(path)
+                log.info(f"[Browser] Удалён lock-файл профиля: {name}")
+        except Exception:
+            pass
+
+def children_rss_mb():
+    """Суммарный ТЕКУЩИЙ RSS процессов Chromium в МБ (на Render нет resource модуля-лимита)."""
+    total_kb = 0
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    cmd = f.read().decode("utf-8", "ignore")
+                if "chrom" not in cmd.lower() and USER_DATA_DIR not in cmd:
+                    continue
+                with open(f"/proc/{pid}/status", "r") as f:
+                    for line in f:
+                        if line.startswith("VmRSS:"):
+                            total_kb += int(line.split()[1])
+                            break
+            except Exception:
+                continue
+    except Exception:
+        return 0.0
+    return total_kb / 1024.0
+
+async def launch_context(p):
+    """Пытаемся новый headless (--headless=new), при неудаче — классический."""
+    os.makedirs(USER_DATA_DIR, exist_ok=True)
+    cleanup_profile_locks()
+
+    opts = dict(
+        user_data_dir=USER_DATA_DIR,
+        viewport={"width": 1280, "height": 720},
+        java_script_enabled=True,
+        ignore_https_errors=False,
+    )
+
+    try:
+        ctx = await p.chromium.launch_persistent_context(
+            headless=False,
+            args=['--headless=new'] + BASE_ARGS,
+            **opts
+        )
+        log.info("[Browser] Запущен новый headless-режим (--headless=new).")
+        return ctx
+    except Exception as e:
+        log.warning(f"[Browser] --headless=new недоступен ({e}). Откат на классический headless.")
+        cleanup_profile_locks()
+        return await p.chromium.launch_persistent_context(headless=True, args=BASE_ARGS, **opts)
+
+async def route_filter(route):
+    """Режем только тяжёлое. Ресурсы капчи НЕ трогаем — без них чекбокс не рисуется."""
+    try:
+        req = route.request
+        url = req.url.lower()
+        rtype = req.resource_type
+
+        if any(x in url for x in ("cloudflare", "cdn-cgi", "turnstile", "challenge-platform")):
+            await route.continue_()
+            return
+        if "intercom" in url:
+            await route.abort()
+            return
+        if rtype in ("media", "font"):
+            await route.abort()
+            return
+        if rtype == "image" and "bandit.camp" not in url:
+            await route.abort()
+            return
+        await route.continue_()
+    except Exception:
+        try:
+            await route.continue_()
+        except Exception:
+            pass
+
+# ==================== РАБОЧАЯ СЕССИЯ PLAYWRIGHT ====================
+async def session_loop(page):
+    """Основной цикл страницы: открытие, капча, контроль тишины сокета и памяти."""
+    silent_reloads = 0
+    while True:
+        if page.is_closed():
+            raise RuntimeError("Страница браузера закрыта")
+
+        with state_lock:
+            METRICS["page_reloads"] += 1
+            METRICS["last_game_frame_time"] = 0
+            METRICS["last_any_frame_time"] = 0
+            METRICS["ws_connected"] = False
+
+        log.info("Открытие bandit.camp...")
+        try:
+            await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=LOAD_TIMEOUT)
+        except Exception as e:
+            raise RuntimeError(f"Не удалось открыть страницу: {e}")
+
+        log.info("Страница загружена. Сниффер слушает события...")
+        try:
+            await page.add_style_tag(content="* { text-shadow: none !important; box-shadow: none !important; }")
+        except Exception:
+            pass
+
+        load_time = time.time()
+        last_housekeeping = 0.0
+        cf_failures = 0
+
+        while True:
+            await asyncio.sleep(5)
+            if page.is_closed():
+                raise RuntimeError("Страница браузера закрыта")
+            now = time.time()
+
+            # 1. Заголовок и капча
+            try:
+                title = await page.title()
                 with state_lock:
-                    METRICS["last_error"] = str(e)
-                await asyncio.sleep(5)
-                break
+                    METRICS["page_title"] = title
+                low = title.lower()
+                if any(x in low for x in ("just a moment", "attention required")):
+                    with state_lock:
+                        METRICS["cf_detected"] = True
+                    if await bypass_cloudflare(page):
+                        cf_failures = 0
+                        continue
+                    cf_failures += 1
+                    if cf_failures >= 3:
+                        raise RuntimeError("Cloudflare не пройден за 3 попытки — перезапуск браузера")
+                    log.warning(f"🛡 [CF] Не прожата ({cf_failures}/3). Перезагрузка страницы для новой капчи...")
+                    with state_lock:
+                        METRICS["last_game_frame_time"] = 0
+                    await page.reload(wait_until="domcontentloaded", timeout=LOAD_TIMEOUT)
+                    load_time = time.time()
+                    continue
+                else:
+                    cf_failures = 0
+                    with state_lock:
+                        METRICS["cf_detected"] = False
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+
+            # 2. Контроль памяти (Render Free: 512 МБ)
+            rss = children_rss_mb()
+            if rss > MAX_RSS_MB:
+                raise RuntimeError(f"Память Chromium {rss:.0f} МБ > {MAX_RSS_MB} МБ — перезапуск браузера")
+
+            # 3. Контроль тишины: живой сокет = любой кадр, не только рейн (heartbeat)
+            with state_lock:
+                last_any = METRICS["last_any_frame_time"]
+
+            reference = last_any if last_any > 0 else load_time
+            silence = now - reference
+
+            if last_any > 0 and silence < 60:
+                silent_reloads = 0
+
+            if silence > SILENCE_LIMIT:
+                silent_reloads += 1
+                with state_lock:
+                    METRICS["silent_reloads"] += 1
+                if silent_reloads >= MAX_SILENT_RELOADS:
+                    raise RuntimeError(
+                        f"Ни один сокет не прислал кадров {silence:.0f}с после {silent_reloads} перезагрузок — полный перезапуск"
+                    )
+                log.warning(f"⚠️ Тишина сокетов {silence:.0f}с. Мягкая перезагрузка ({silent_reloads}/{MAX_SILENT_RELOADS})...")
+                try:
+                    with state_lock:
+                        METRICS["last_any_frame_time"] = 0
+                        METRICS["last_game_frame_time"] = 0
+                        METRICS["ws_connected"] = False
+                    await page.reload(wait_until="domcontentloaded", timeout=LOAD_TIMEOUT)
+                    load_time = time.time()
+                    log.info("Страница перезагружена. Продолжаем слушать...")
+                    continue
+                except Exception as e:
+                    raise RuntimeError(f"Перезагрузка не удалась: {e}")
+
+            # 4. Периодическая уборка
+            if now - last_housekeeping > 60:
+                last_housekeeping = now
+                gc.collect()
+
+async def run_single_session():
+    """Один жизненный цикл браузера. Супервизор перезапускает при любом сбое."""
+    async with async_playwright() as p:
+        context = None
+        try:
+            context = await launch_context(p)
+            page = context.pages[0] if context.pages else await context.new_page()
+            await stealth_async(page)
+            await page.route("**/*", route_filter)
+
+            def on_websocket(ws):
+                url = ws.url
+                register_socket(url)
+
+                if is_cf_socket(url):
+                    log.info(f"🛡 [CF] Сокет капчи: {url[:80]}")
+                    with state_lock:
+                        METRICS["cf_detected"] = True
+                    asyncio.ensure_future(bypass_cloudflare(page))
+                    return
+
+                log.info(f"WebSocket подключен: {url}")
+                with state_lock:
+                    METRICS["ws_connected"] = True
+                    METRICS["ws_url"] = url
+
+                def on_close():
+                    log.warning(f"WebSocket отключен: {url}")
+                    with state_lock:
+                        if METRICS["ws_url"] == url:
+                            METRICS["ws_connected"] = False
+
+                def on_frame(payload):
+                    now = time.time()
+                    with state_lock:
+                        METRICS["ws_frames_total"] += 1
+                        METRICS["last_frame_time"] = now
+                        METRICS["last_any_frame_time"] = now
+                        sock = METRICS["sockets"].get(url)
+                        if sock:
+                            sock["frames"] += 1
+                            sock["last_frame"] = now
+
+                    if isinstance(payload, bytes):
+                        try:
+                            payload = payload.decode('utf-8', errors='ignore')
+                        except Exception:
+                            return
+                    if not any(k in payload for k in ("rain", "chat.rain")):
+                        return
+                    try:
+                        hits = handle_ws_frame(payload, url)
+                    except Exception as e:
+                        log.debug(f"Ошибка обработки кадра: {e}")
+                        return
+
+                    if hits:
+                        with state_lock:
+                            METRICS["ws_connected"] = True
+                            METRICS["ws_url"] = url
+
+                ws.on("framereceived", on_frame)
+                ws.on("close", on_close)
+
+            page.on("websocket", on_websocket)
+            page.on("crash", lambda: log.critical("💥 Страница упала (crash)."))
+
+            await session_loop(page)
+
+        finally:
+            with state_lock:
+                METRICS["ws_connected"] = False
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
 
 # ==================== ГЛАВНЫЙ СУПЕРВИЗОР ====================
 async def run_supervisor():
     """Бессмертный супервизор: никогда не завершает работу"""
     asyncio.create_task(watchdog_loop())
     while True:
+        with state_lock:
+            METRICS["sessions_total"] += 1
         try:
             await run_single_session()
+            log.warning("Сессия завершилась. Перезапуск через 1с...")
+            await asyncio.sleep(1)
         except Exception as e:
             log.critical(f"Сбой сессии браузера: {e}. Перезапуск через 3с...")
             with state_lock:
                 METRICS["browser_restarts"] += 1
                 METRICS["last_error"] = str(e)
+                METRICS["ws_connected"] = False
             await asyncio.sleep(3)
 
 if __name__ == "__main__":
