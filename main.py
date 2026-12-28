@@ -19,13 +19,13 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf11"
+CODE_VERSION = "2026.12.28-cf12"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
 CF_BUDGET = int(os.getenv("CF_BUDGET", "120"))   # managed-challenge проходит за 50-80с, ждём до 120с
 MAX_SILENT_RELOADS = 3        # столько перезагрузок подряд -> полный перезапуск браузера
-MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "380"))  # порог памяти браузера (PSS): 512 МБ Free минус Flask+Python
+MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "0"))    # 0 = контроль памяти отключён (OOM ловит сам Render)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -859,16 +859,22 @@ async def session_loop(page):
             except Exception:
                 pass
 
-            # 2. Контроль памяти (Render Free: 512 МБ).
-            # Даём 40с на прогрев после старта и требуем 3 замера подряд выше порога,
-            # чтобы разовый пик при загрузке SPA не убивал живую сессию.
-            if now - load_time > 40:
+            # 2. Контроль памяти: по умолчанию ОТКЛЮЧЁН. Render сам перезапустит
+            # контейнер при реальном OOM, а проактивный рестарт убивал живые сессии
+            # (Chromium штатно держит 550-600 МБ PSS). Включается только если
+            # явно задать MAX_RSS_MB>0 в переменных окружения.
+            if MAX_RSS_MB > 0 and now - load_time > 40:
                 rss = children_rss_mb()
                 if rss > MAX_RSS_MB:
                     mem_over += 1
                     log.warning(f"⚠️ [Mem] {rss:.0f} МБ > {MAX_RSS_MB} МБ (замер {mem_over}/3)")
                     if mem_over >= 3:
-                        raise RuntimeError(f"Память Chromium {rss:.0f} МБ > {MAX_RSS_MB} МБ — перезапуск браузера")
+                        with state_lock:
+                            ws_alive = METRICS.get("ws_connected")
+                        if not ws_alive:
+                            raise RuntimeError(f"Память Chromium {rss:.0f} МБ > {MAX_RSS_MB} МБ — перезапуск браузера")
+                        log.warning("⚠️ [Mem] Память выше порога, но сокет игры жив — сессию не трогаем.")
+                        mem_over = 0
                 else:
                     mem_over = 0
 
