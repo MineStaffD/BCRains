@@ -17,7 +17,7 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-hardened"
+CODE_VERSION = "2026.12.28-cf2"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 90            # тишина игрового сокета до мягкой перезагрузки, сек
@@ -57,6 +57,8 @@ METRICS = {
     "silent_reloads": 0,
     "sessions_total": 0,
     "cf_detected": False,
+    "cf_bypass_active": False,
+    "cf_last_state": {},
     "page_title": "Инициализация...",
     "last_error": "Нет",
     # диагностика игрового сокета
@@ -144,6 +146,7 @@ def get_info():
             "last_game_frame_ago_sec": last_game_ago,
             "sockets": sockets,
             "cf_detected": METRICS["cf_detected"],
+            "cf_last_state": METRICS["cf_last_state"],
             "page_title": METRICS["page_title"],
             "browser_restarts": METRICS["browser_restarts"],
             "page_reloads": METRICS["page_reloads"],
@@ -376,80 +379,154 @@ TURNSTILE_SELECTORS = (
 )
 
 async def _cf_present(page):
-    """Блокировка считается активной по заголовку/странице челленджа, а не по любому iframe Turnstile на сайте."""
+    """Блокировка активна по признакам страницы-челленджа, а не по любому iframe Turnstile."""
     try:
-        low = (await page.title()).lower()
-        if any(x in low for x in ("just a moment", "attention required")):
+        title = await asyncio.wait_for(page.title(), timeout=3)
+        low = title.lower()
+        if any(x in low for x in ("just a moment", "attention required", "you have been blocked")):
             return True
         if "#challenge-stage" in page.url or "/cdn-cgi/challenge-platform" in page.url:
             return True
-        if await page.locator('#challenge-stage').count() > 0:
+        if await asyncio.wait_for(page.locator('#challenge-stage').count(), timeout=3) > 0:
             return True
-        body = await page.locator("body").inner_text(timeout=2000)
-        return "проверк" in body.lower() or "verifying you are human" in body.lower() or "checking your browser" in body.lower()
+        return False
     except Exception:
         return True
 
+async def _cf_describe(page):
+    """Диагностика: что именно видим на странице блокировки."""
+    info = {"title": "?", "iframes": [], "checkbox": False, "blocked": False, "challenge_stage": False}
+    try:
+        info["title"] = await asyncio.wait_for(page.title(), timeout=3)
+    except Exception:
+        pass
+    low = info["title"].lower()
+    info["blocked"] = any(x in low for x in ("blocked", "access denied", "attention required"))
+    try:
+        info["challenge_stage"] = await asyncio.wait_for(page.locator('#challenge-stage').count(), timeout=2) > 0
+    except Exception:
+        pass
+    try:
+        frames = page.locator('iframe')
+        n = await asyncio.wait_for(frames.count(), timeout=3)
+        for i in range(min(n, 12)):
+            try:
+                src = await asyncio.wait_for(frames.nth(i).get_attribute("src"), timeout=1)
+            except Exception:
+                src = None
+            if not src:
+                continue
+            if any(k in src.lower() for k in ("challenge", "turnstile", "cloudflare", "cdn-cgi")):
+                try:
+                    box = await asyncio.wait_for(frames.nth(i).bounding_box(), timeout=1)
+                except Exception:
+                    box = None
+                info["iframes"].append({
+                    "src": src[:90],
+                    "size": f"{int(box['width'])}x{int(box['height'])}" if box else "hidden"
+                })
+    except Exception:
+        pass
+    return info
+
 async def _find_turnstile_box(page):
+    """Координаты видимого iframe Turnstile в главном документе."""
     frames = page.locator('iframe[src*="challenges.cloudflare.com"], iframe[src*="challenge-platform"]')
     try:
-        count = await frames.count()
+        count = await asyncio.wait_for(frames.count(), timeout=3)
     except Exception:
         return None
-    for i in range(count):
+    for i in range(min(count, 8)):
         try:
-            box = await frames.nth(i).bounding_box()
-            if box and box["width"] >= 90 and 35 <= box["height"] <= 220:
-                return box
+            box = await asyncio.wait_for(frames.nth(i).bounding_box(), timeout=1.5)
         except Exception:
-            pass
+            continue
+        if box and box["width"] >= 90 and 35 <= box["height"] <= 260:
+            return box
     return None
 
+async def _click_turnstile_in_frames(page):
+    """Клик по видимому чекбоксу внутри фрейма капчи. Только видимые элементы, короткий таймаут."""
+    for frame in page.frames:
+        furl = (frame.url or "").lower()
+        if not any(x in furl for x in ("challenges.cloudflare.com", "challenge-platform", "turnstile", "cdn-cgi")):
+            continue
+        for sel in TURNSTILE_SELECTORS:
+            try:
+                loc = frame.locator(sel)
+                n = await asyncio.wait_for(loc.count(), timeout=1.5)
+                if n == 0:
+                    continue
+                target = loc.first
+                if not await asyncio.wait_for(target.is_visible(), timeout=1.5):
+                    continue
+                await asyncio.wait_for(target.click(timeout=1200), timeout=3)
+                log.info(f"🛡 [CF] Клик по видимому чекбоксу '{sel}'.")
+                return True
+            except Exception:
+                continue
+    return False
+
 async def _bypass_cloudflare(page):
-    """Прожатие Turnstile: клик по чекбоксу внутри фрейма капчи, затем координатный фолбэк."""
+    """Обход Turnstile с жёстким дедлайном: ни одна операция не может съесть бюджет."""
     log.info("🛡 [CF] Попытка прожатия Cloudflare Turnstile...")
     deadline = time.time() + 25
-    while time.time() < deadline:
-        try:
-            for frame in page.frames:
-                furl = (frame.url or "").lower()
-                if not any(x in furl for x in ("challenges.cloudflare.com", "challenge-platform", "turnstile", "cdn-cgi")):
-                    continue
-                for sel in TURNSTILE_SELECTORS:
-                    loc = frame.locator(sel)
-                    try:
-                        if await loc.count() == 0:
-                            continue
-                        await loc.first.click(timeout=2500, force=True)
-                        log.info(f"🛡 [CF] Клик по чекбоксу '{sel}' внутри фрейма капчи.")
-                        await asyncio.sleep(2.5)
-                        if not await _cf_present(page):
-                            with state_lock:
-                                METRICS["cf_detected"] = False
-                            log.info("🛡 [CF] Капча пройдена ✅")
-                            return True
-                    except Exception:
-                        continue
+    attempt = 0
 
+    while time.time() < deadline:
+        attempt += 1
+
+        desc = await _cf_describe(page)
+        with state_lock:
+            METRICS["cf_last_state"] = desc
+
+        if desc["iframes"] or desc["challenge_stage"]:
+            log.info(f"🛡 [CF] Попытка {attempt}: iframes={desc['iframes']} stage={desc['challenge_stage']}")
+        elif attempt == 1:
+            log.warning(
+                f"🛡 [CF] Чекбокса Turnstile не найдено. title={desc['title'][:60]!r} "
+                f"blocked={desc['blocked']}"
+            )
+
+        if desc["blocked"]:
+            log.error("⛔ [CF] Это не челлендж, а блокировка IP. Клики не помогут — нужен прокси или другой IP.")
+            return False
+
+        clicked = await _click_turnstile_in_frames(page)
+        if not clicked:
             box = await _find_turnstile_box(page)
             if box:
-                x = box["x"] + 30
-                y = box["y"] + (box["height"] / 2)
-                await page.mouse.move(x, y, steps=8)
-                await asyncio.sleep(0.2)
-                await page.mouse.click(x, y)
-                log.info("🛡 [CF] Координатный клик по iframe капчи.")
-                await asyncio.sleep(2.5)
+                try:
+                    x = box["x"] + 30
+                    y = box["y"] + (box["height"] / 2)
+                    await asyncio.wait_for(page.mouse.move(x, y, steps=8), timeout=3)
+                    await asyncio.sleep(0.2)
+                    await asyncio.wait_for(page.mouse.click(x, y), timeout=3)
+                    clicked = True
+                    log.info("🛡 [CF] Координатный клик по iframe капчи.")
+                except Exception:
+                    pass
+
+        if not clicked:
+            # Кликать не по чему: обычно managed-challenge решается сам, ждём пассивно
+            if time.time() < deadline - 3:
+                await asyncio.sleep(2)
                 if not await _cf_present(page):
                     with state_lock:
                         METRICS["cf_detected"] = False
-                    log.info("🛡 [CF] Капча пройдена ✅")
+                    log.info("🛡 [CF] Капча пройдена автоматически ✅")
                     return True
-        except Exception as e:
-            log.debug(f"[CF] Ошибка попытки: {e}")
-        await asyncio.sleep(1.5)
+                continue
+            break
 
-    log.warning("🛡 [CF] Капча не прожата за 25с.")
+        await asyncio.sleep(2.5)
+        if not await _cf_present(page):
+            with state_lock:
+                METRICS["cf_detected"] = False
+            log.info("🛡 [CF] Капча пройдена ✅")
+            return True
+
+    log.warning(f"🛡 [CF] Капча не прожата (попыток: {attempt}).")
     return False
 
 async def bypass_cloudflare(page):
@@ -493,6 +570,16 @@ def cleanup_profile_locks():
                 log.info(f"[Browser] Удалён lock-файл профиля: {name}")
         except Exception:
             pass
+
+def reset_profile():
+    """Пересоздаёт профиль: битый/подозрительный отпечаток после падений только мешает капче."""
+    import shutil
+    try:
+        if os.path.isdir(USER_DATA_DIR):
+            shutil.rmtree(USER_DATA_DIR, ignore_errors=True)
+            log.warning("[Browser] Профиль браузера пересоздан.")
+    except Exception as e:
+        log.error(f"[Browser] Не удалось пересоздать профиль: {e}")
 
 def children_rss_mb():
     """Суммарный ТЕКУЩИЙ RSS процессов Chromium в МБ (на Render нет resource модуля-лимита)."""
@@ -757,6 +844,7 @@ async def run_single_session():
 async def run_supervisor():
     """Бессмертный супервизор: никогда не завершает работу"""
     asyncio.create_task(watchdog_loop())
+    cf_streak = 0
     while True:
         with state_lock:
             METRICS["sessions_total"] += 1
@@ -765,12 +853,26 @@ async def run_supervisor():
             log.warning("Сессия завершилась. Перезапуск через 1с...")
             await asyncio.sleep(1)
         except Exception as e:
-            log.critical(f"Сбой сессии браузера: {e}. Перезапуск через 3с...")
+            msg = str(e)
+            log.critical(f"Сбой сессии браузера: {msg}. Перезапуск через 3с...")
             with state_lock:
                 METRICS["browser_restarts"] += 1
-                METRICS["last_error"] = str(e)
+                METRICS["last_error"] = msg
                 METRICS["ws_connected"] = False
-            await asyncio.sleep(3)
+
+            # Самовосстановление: подряд идущие провалы капчи -> новый профиль браузера
+            pause = 3
+            if "Cloudflare" in msg or "капч" in msg.lower():
+                cf_streak += 1
+                if cf_streak >= 3:
+                    log.warning("[Supervisor] 3 провала капчи подряд — пересоздаём профиль браузера.")
+                    reset_profile()
+                    cf_streak = 0
+                    pause = 10  # даём Cloudflare остыть после смены отпечатка
+            else:
+                cf_streak = 0
+
+            await asyncio.sleep(pause)
 
 if __name__ == "__main__":
     flask_thread = threading.Thread(target=run_flask, daemon=True)
