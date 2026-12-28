@@ -19,13 +19,13 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf10"
+CODE_VERSION = "2026.12.28-cf11"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
 CF_BUDGET = int(os.getenv("CF_BUDGET", "120"))   # managed-challenge проходит за 50-80с, ждём до 120с
 MAX_SILENT_RELOADS = 3        # столько перезагрузок подряд -> полный перезапуск браузера
-MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "330"))  # порог памяти Chromium: 512 МБ Free минус Flask+Python
+MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "380"))  # порог памяти браузера (PSS): 512 МБ Free минус Flask+Python
 
 logging.basicConfig(
     level=logging.INFO,
@@ -682,8 +682,24 @@ def reset_profile():
         except Exception as e:
             log.error(f"[Browser] Не удалось пересоздать профиль: {e}")
 
+def _pss_kb(pid):
+    """PSS процесса в КБ: учитывает общие страницы пропорционально, без двойного счёта."""
+    try:
+        with open(f"/proc/{pid}/smaps_rollup", "r") as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    return int(line.split()[1])
+    except Exception:
+        pass
+    return None
+
 def children_rss_mb():
-    """Суммарный ТЕКУЩИЙ RSS процессов браузера в МБ (на Render нет resource модуля-лимита)."""
+    """Фактическая память процессов браузера в МБ (PSS).
+
+    Раньше суммировался RSS по каждому процессу Chromium — общие библиотеки и
+    куча V8 считались в каждом процессе отдельно, отсюда 900+ МБ при реальных
+    ~300. PSS делит общие страницы между процессами и даёт честный объём.
+    """
     total_kb = 0
     try:
         for pid in os.listdir("/proc"):
@@ -694,11 +710,15 @@ def children_rss_mb():
                     cmd = f.read().decode("utf-8", "ignore")
                 if "chrom" not in cmd.lower() and "firefox" not in cmd.lower() and USER_DATA_DIR not in cmd:
                     continue
-                with open(f"/proc/{pid}/status", "r") as f:
-                    for line in f:
-                        if line.startswith("VmRSS:"):
-                            total_kb += int(line.split()[1])
-                            break
+                pss = _pss_kb(pid)
+                if pss is None:
+                    with open(f"/proc/{pid}/status", "r") as f:
+                        for line in f:
+                            if line.startswith("VmRSS:"):
+                                pss = int(line.split()[1])
+                                break
+                if pss:
+                    total_kb += pss
             except Exception:
                 continue
     except Exception:
@@ -798,6 +818,7 @@ async def session_loop(page):
 
         load_time = time.time()
         last_housekeeping = 0.0
+        mem_over = 0
 
         while True:
             await asyncio.sleep(5)
@@ -838,10 +859,18 @@ async def session_loop(page):
             except Exception:
                 pass
 
-            # 2. Контроль памяти (Render Free: 512 МБ)
-            rss = children_rss_mb()
-            if rss > MAX_RSS_MB:
-                raise RuntimeError(f"Память Chromium {rss:.0f} МБ > {MAX_RSS_MB} МБ — перезапуск браузера")
+            # 2. Контроль памяти (Render Free: 512 МБ).
+            # Даём 40с на прогрев после старта и требуем 3 замера подряд выше порога,
+            # чтобы разовый пик при загрузке SPA не убивал живую сессию.
+            if now - load_time > 40:
+                rss = children_rss_mb()
+                if rss > MAX_RSS_MB:
+                    mem_over += 1
+                    log.warning(f"⚠️ [Mem] {rss:.0f} МБ > {MAX_RSS_MB} МБ (замер {mem_over}/3)")
+                    if mem_over >= 3:
+                        raise RuntimeError(f"Память Chromium {rss:.0f} МБ > {MAX_RSS_MB} МБ — перезапуск браузера")
+                else:
+                    mem_over = 0
 
             # 3. Контроль тишины: живой сокет = любой кадр, не только рейн (heartbeat)
             with state_lock:
