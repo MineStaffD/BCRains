@@ -17,7 +17,7 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf5"
+CODE_VERSION = "2026.12.28-cf6"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
@@ -79,11 +79,11 @@ state_lock = threading.Lock()
 # viewport 1366x768 проваливается, поэтому держим 1280x720.
 BROWSER_MODE = {"engine": "chromium", "headless": "new"}
 
-# Порядок стратегий при провалах капчи
+# Порядок стратегий при провалах капчи: сначала Chromium new, затем сразу Firefox как запасной
 BROWSER_STRATEGIES = [
-    ("chromium", "new"),      # probe: 78.3с
-    ("chromium", "classic"),  # probe: 77.7с
-    ("firefox", "classic"),   # probe: 48.9с (1-й круг)
+    ("chromium", "new"),      # probe 2-й круг: 78.3с
+    ("firefox", "classic"),   # probe 1-й круг: 48.9с
+    ("chromium", "classic"),  # probe 2-й круг: 77.7с
 ]
 
 def parse_scrap(val):
@@ -662,6 +662,9 @@ async def launch_context(p):
     headless = BROWSER_MODE["headless"]
 
     udir = profile_dir(engine_name)
+    # Свежий профиль на каждую сессию, как в probe.py (там каждый вариант стартовал
+    # с нуля и капча проходила за 48-80с). Старый профиль после провалов только мешает.
+    reset_profile()
     os.makedirs(udir, exist_ok=True)
     cleanup_profile_locks(engine_name)
 
@@ -692,33 +695,7 @@ async def launch_context(p):
     log.info("[Browser] Запуск классического headless-режима Chromium.")
     return await p.chromium.launch_persistent_context(headless=True, args=BASE_ARGS, **opts)
 
-async def route_filter(route):
-    """Режем только тяжёлое. Ресурсы капчи НЕ трогаем — без них чекбокс не рисуется."""
-    try:
-        req = route.request
-        url = req.url.lower()
-        rtype = req.resource_type
-
-        if any(x in url for x in ("cloudflare", "cdn-cgi", "turnstile", "challenge-platform")):
-            await route.continue_()
-            return
-        if "intercom" in url:
-            await route.abort()
-            return
-        if rtype in ("media", "font"):
-            await route.abort()
-            return
-        if rtype == "image" and "bandit.camp" not in url:
-            await route.abort()
-            return
-        await route.continue_()
-    except Exception:
-        try:
-            await route.continue_()
-        except Exception:
-            pass
-
-# ==================== РАБОЧАЯ СЕССИЯ PLAYWRIGHT ====================
+# ==================== БРАУЗЕР ====================
 async def session_loop(page):
     """Основной цикл страницы: открытие, капча, контроль тишины сокета и памяти."""
     silent_reloads = 0
@@ -739,14 +716,9 @@ async def session_loop(page):
             raise RuntimeError(f"Не удалось открыть страницу: {e}")
 
         log.info("Страница загружена. Сниффер слушает события...")
-        try:
-            await page.add_style_tag(content="* { text-shadow: none !important; box-shadow: none !important; }")
-        except Exception:
-            pass
 
         load_time = time.time()
         last_housekeeping = 0.0
-        cf_failures = 0
 
         while True:
             await asyncio.sleep(5)
@@ -764,23 +736,15 @@ async def session_loop(page):
                     with state_lock:
                         METRICS["cf_detected"] = True
                     if await bypass_cloudflare(page):
-                        cf_failures = 0
                         load_time = time.time()
                         with state_lock:
                             METRICS["last_any_frame_time"] = 0
                             METRICS["last_game_frame_time"] = 0
                         continue
-                    cf_failures += 1
-                    if cf_failures >= 3:
-                        raise RuntimeError("Cloudflare не пройден за 3 попытки — перезапуск браузера")
-                    log.warning(f"🛡 [CF] Не прожата ({cf_failures}/3). Перезагрузка страницы для новой капчи...")
-                    with state_lock:
-                        METRICS["last_game_frame_time"] = 0
-                    await page.reload(wait_until="domcontentloaded", timeout=LOAD_TIMEOUT)
-                    load_time = time.time()
-                    continue
+                    raise RuntimeError(
+                        f"Cloudflare не пройден за {CF_BUDGET}с — перезапуск браузера со свежим профилем"
+                    )
                 else:
-                    cf_failures = 0
                     with state_lock:
                         METRICS["cf_detected"] = False
             except RuntimeError:
@@ -842,7 +806,6 @@ async def run_single_session():
             context = await launch_context(p)
             page = context.pages[0] if context.pages else await context.new_page()
             await apply_stealth(page)
-            await page.route("**/*", route_filter)
 
             def on_websocket(ws):
                 url = ws.url
