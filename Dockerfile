@@ -12,4 +12,4 @@ COPY main.py stealth.py ./
 
 EXPOSE 10000
 
-CMD ["python", "main.py"]
+CMD ["xvfb-run", "-a", "-s", "-screen 0 1280x720x24", "python", "main.py"]

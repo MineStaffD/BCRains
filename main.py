@@ -17,11 +17,11 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf6"
+CODE_VERSION = "2026.12.28-cf7"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
-CF_BUDGET = 180               # managed-challenge на Free Render решается 50-80с, даём запас
+CF_BUDGET = int(os.getenv("CF_BUDGET", "120"))   # managed-challenge проходит за 50-80с, ждём до 120с
 MAX_SILENT_RELOADS = 3        # столько перезагрузок подряд -> полный перезапуск браузера
 MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "330"))  # порог памяти Chromium: 512 МБ Free минус Flask+Python
 
@@ -74,16 +74,15 @@ METRICS = {
 _cf_task = None
 state_lock = threading.Lock()
 
-# Режим браузера переключается супервизором после провалов капчи.
-# Прогон probe (2-й круг): Chromium проходит за 77-80с независимо от stealth,
-# viewport 1366x768 проваливается, поэтому держим 1280x720.
-BROWSER_MODE = {"engine": "chromium", "headless": "new"}
+# В Docker headless Chromium капчу не проходит, а Firefox не стартует (таймаут 180с).
+# Основной режим — headed Chromium под Xvfb (виртуальный дисплей из образа Playwright).
+BROWSER_MODE = {"engine": "chromium", "headless": "headed"}
 
-# Порядок стратегий при провалах капчи: сначала Chromium new, затем сразу Firefox как запасной
+# Порядок стратегий при провалах капчи
 BROWSER_STRATEGIES = [
-    ("chromium", "new"),      # probe 2-й круг: 78.3с
-    ("firefox", "classic"),   # probe 1-й круг: 48.9с
-    ("chromium", "classic"),  # probe 2-й круг: 77.7с
+    ("chromium", "headed"),   # headed под Xvfb — основной
+    ("chromium", "new"),      # --headless=new, если Xvfb недоступен
+    ("chromium", "classic"),  # классический headless
 ]
 
 def parse_scrap(val):
@@ -677,13 +676,32 @@ async def launch_context(p):
 
     if engine_name == "firefox":
         log.info("[Browser] Запуск Firefox (headless).")
-        return await p.firefox.launch_persistent_context(headless=True, **opts)
+        return await p.firefox.launch_persistent_context(headless=True, timeout=60000, **opts)
+
+    if headless == "headed":
+        if os.environ.get("DISPLAY"):
+            try:
+                ctx = await p.chromium.launch_persistent_context(
+                    headless=False,
+                    args=BASE_ARGS,
+                    timeout=60000,
+                    **opts
+                )
+                log.info("[Browser] Запущен headed Chromium под Xvfb (DISPLAY=%s)." % os.environ.get("DISPLAY"))
+                return ctx
+            except Exception as e:
+                log.warning(f"[Browser] Headed Chromium не стартовал ({e}). Откат на --headless=new.")
+                cleanup_profile_locks(engine_name)
+        else:
+            log.warning("[Browser] DISPLAY не задан (запусти через xvfb-run). Откат на --headless=new.")
+        headless = "new"
 
     if headless == "new":
         try:
             ctx = await p.chromium.launch_persistent_context(
                 headless=False,
                 args=['--headless=new'] + BASE_ARGS,
+                timeout=60000,
                 **opts
             )
             log.info("[Browser] Запущен новый headless-режим Chromium (--headless=new).")
@@ -693,7 +711,7 @@ async def launch_context(p):
             cleanup_profile_locks(engine_name)
 
     log.info("[Browser] Запуск классического headless-режима Chromium.")
-    return await p.chromium.launch_persistent_context(headless=True, args=BASE_ARGS, **opts)
+    return await p.chromium.launch_persistent_context(headless=True, args=BASE_ARGS, timeout=60000, **opts)
 
 # ==================== БРАУЗЕР ====================
 async def session_loop(page):
