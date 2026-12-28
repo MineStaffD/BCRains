@@ -2,9 +2,11 @@ import os
 import gc
 import json
 import time
+import shutil
 import asyncio
 import logging
 import threading
+import subprocess
 from datetime import datetime
 import requests
 from flask import Flask, jsonify, request
@@ -17,7 +19,7 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf7"
+CODE_VERSION = "2026.12.28-cf8"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
@@ -934,9 +936,56 @@ async def run_supervisor():
 
             await asyncio.sleep(pause)
 
+def ensure_display():
+    """Поднимает Xvfb сами, без xvfb-run: headed Chromium нужен DISPLAY.
+
+    Если DISPLAY уже задан или Xvfb недоступен — просто выходим, тогда
+    launch_context откатится на --headless=new.
+    """
+    if os.environ.get("DISPLAY"):
+        log.info(f"[Display] DISPLAY уже задан: {os.environ['DISPLAY']}")
+        return True
+    if os.name == "nt":
+        return False
+    xvfb = shutil.which("Xvfb")
+    if not xvfb:
+        log.warning("[Display] Xvfb не найден — headed-режим недоступен, будет headless.")
+        return False
+
+    for num in range(99, 110):
+        sock = f"/tmp/.X11-unix/X{num}"
+        if os.path.exists(sock) or os.path.exists(f"/tmp/.X{num}-lock"):
+            continue
+        try:
+            proc = subprocess.Popen(
+                [xvfb, f":{num}", "-screen", "0", "1280x720x24", "-nolisten", "tcp"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as e:
+            log.warning(f"[Display] Не удалось запустить Xvfb: {e}")
+            return False
+        for _ in range(50):
+            if proc.poll() is not None:
+                break
+            if os.path.exists(sock):
+                os.environ["DISPLAY"] = f":{num}"
+                log.info(f"[Display] Xvfb запущен на :{num} (pid {proc.pid}).")
+                return True
+            time.sleep(0.1)
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    log.warning("[Display] Xvfb не стартовал — будет headless.")
+    return False
+
 if __name__ == "__main__":
+    log.info(f"[Start] {CODE_VERSION}, Python {os.sys.version.split()[0]}, PORT={PORT}")
     flask_thread = threading.Thread(target=run_flask, daemon=True)
     flask_thread.start()
+
+    ensure_display()
 
     pinger_thread = threading.Thread(target=keep_alive_worker, daemon=True)
     pinger_thread.start()
