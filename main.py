@@ -17,10 +17,11 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf2"
+CODE_VERSION = "2026.12.28-cf3"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 90            # тишина игрового сокета до мягкой перезагрузки, сек
+CF_BUDGET = 90                # сколько ждём managed-challenge, не сбрасывая его
 MAX_SILENT_RELOADS = 3        # столько перезагрузок подряд -> полный перезапуск браузера
 MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "330"))  # порог памяти Chromium: 512 МБ Free минус Flask+Python
 
@@ -70,6 +71,9 @@ METRICS = {
     "cf_bypass_active": False
 }
 state_lock = threading.Lock()
+
+# Режим headless переключается супервизором, если виджет капчи не рисуется
+BROWSER_MODE = {"mode": "new"}
 
 def parse_scrap(val):
     try:
@@ -378,12 +382,23 @@ TURNSTILE_SELECTORS = (
     'div[role="checkbox"]',
 )
 
+CF_TITLE_MARKERS = (
+    "just a moment",
+    "attention required",
+    "you have been blocked",
+    "checking your browser",
+    "один момент",
+    "подождите",
+    "проверка безопасности",
+    "доступ ограничен",
+)
+
 async def _cf_present(page):
     """Блокировка активна по признакам страницы-челленджа, а не по любому iframe Turnstile."""
     try:
         title = await asyncio.wait_for(page.title(), timeout=3)
         low = title.lower()
-        if any(x in low for x in ("just a moment", "attention required", "you have been blocked")):
+        if any(x in low for x in CF_TITLE_MARKERS):
             return True
         if "#challenge-stage" in page.url or "/cdn-cgi/challenge-platform" in page.url:
             return True
@@ -401,7 +416,7 @@ async def _cf_describe(page):
     except Exception:
         pass
     low = info["title"].lower()
-    info["blocked"] = any(x in low for x in ("blocked", "access denied", "attention required"))
+    info["blocked"] = any(x in low for x in ("you have been blocked", "access denied", "доступ ограничен"))
     try:
         info["challenge_stage"] = await asyncio.wait_for(page.locator('#challenge-stage').count(), timeout=2) > 0
     except Exception:
@@ -468,10 +483,15 @@ async def _click_turnstile_in_frames(page):
     return False
 
 async def _bypass_cloudflare(page):
-    """Обход Turnstile с жёстким дедлайном: ни одна операция не может съесть бюджет."""
+    """Обход Turnstile с разделением сценариев.
+
+    managed-challenge без виджета решается сам за десятки секунд — его нельзя прерывать
+    перезагрузкой. Если виджет есть, но не прожат — кликаем.
+    """
     log.info("🛡 [CF] Попытка прожатия Cloudflare Turnstile...")
-    deadline = time.time() + 25
+    deadline = time.time() + CF_BUDGET
     attempt = 0
+    saw_widget = False
 
     while time.time() < deadline:
         attempt += 1
@@ -480,53 +500,51 @@ async def _bypass_cloudflare(page):
         with state_lock:
             METRICS["cf_last_state"] = desc
 
-        if desc["iframes"] or desc["challenge_stage"]:
-            log.info(f"🛡 [CF] Попытка {attempt}: iframes={desc['iframes']} stage={desc['challenge_stage']}")
-        elif attempt == 1:
-            log.warning(
-                f"🛡 [CF] Чекбокса Turnstile не найдено. title={desc['title'][:60]!r} "
-                f"blocked={desc['blocked']}"
-            )
-
         if desc["blocked"]:
             log.error("⛔ [CF] Это не челлендж, а блокировка IP. Клики не помогут — нужен прокси или другой IP.")
             return False
 
-        clicked = await _click_turnstile_in_frames(page)
-        if not clicked:
-            box = await _find_turnstile_box(page)
-            if box:
-                try:
-                    x = box["x"] + 30
-                    y = box["y"] + (box["height"] / 2)
-                    await asyncio.wait_for(page.mouse.move(x, y, steps=8), timeout=3)
-                    await asyncio.sleep(0.2)
-                    await asyncio.wait_for(page.mouse.click(x, y), timeout=3)
-                    clicked = True
-                    log.info("🛡 [CF] Координатный клик по iframe капчи.")
-                except Exception:
-                    pass
+        has_widget = bool(desc["iframes"]) or desc["challenge_stage"]
+        if has_widget and not saw_widget:
+            saw_widget = True
+            log.info(f"🛡 [CF] Виджет найден: iframes={desc['iframes']} stage={desc['challenge_stage']}")
+        elif not has_widget and attempt == 1:
+            log.info(
+                f"🛡 [CF] Виджета нет — managed-challenge, ждём авто-прожатия до {CF_BUDGET} с. "
+                f"title={desc['title'][:60]!r}"
+            )
 
-        if not clicked:
-            # Кликать не по чему: обычно managed-challenge решается сам, ждём пассивно
-            if time.time() < deadline - 3:
-                await asyncio.sleep(2)
-                if not await _cf_present(page):
-                    with state_lock:
-                        METRICS["cf_detected"] = False
-                    log.info("🛡 [CF] Капча пройдена автоматически ✅")
-                    return True
-                continue
-            break
+        if has_widget:
+            clicked = await _click_turnstile_in_frames(page)
+            if not clicked:
+                box = await _find_turnstile_box(page)
+                if box:
+                    try:
+                        x = box["x"] + 30
+                        y = box["y"] + (box["height"] / 2)
+                        await asyncio.wait_for(page.mouse.move(x, y, steps=8), timeout=3)
+                        await asyncio.sleep(0.2)
+                        await asyncio.wait_for(page.mouse.click(x, y), timeout=3)
+                        clicked = True
+                        log.info("🛡 [CF] Координатный клик по iframe капчи.")
+                    except Exception:
+                        pass
+            if clicked:
+                await asyncio.sleep(2.5)
 
-        await asyncio.sleep(2.5)
         if not await _cf_present(page):
             with state_lock:
                 METRICS["cf_detected"] = False
-            log.info("🛡 [CF] Капча пройдена ✅")
+            mode = "кликом" if has_widget else "автоматически"
+            log.info(f"🛡 [CF] Капча пройдена {mode} ✅ (попыток: {attempt})")
             return True
 
-    log.warning(f"🛡 [CF] Капча не прожата (попыток: {attempt}).")
+        note = "виджет есть" if has_widget else "виджета нет"
+        if note and attempt % 10 == 0:
+            log.info(f"🛡 [CF] Ждём: {note}, прошло {int(time.time() - (deadline - CF_BUDGET))}с / {CF_BUDGET}с")
+        await asyncio.sleep(2)
+
+    log.warning(f"🛡 [CF] Капча не прожата за {CF_BUDGET}с (попыток: {attempt}, виджет: {'да' if saw_widget else 'нет'}).")
     return False
 
 async def bypass_cloudflare(page):
@@ -549,7 +567,7 @@ BASE_ARGS = [
     '--disable-gpu',
     '--use-gl=swiftshader',
     '--disable-blink-features=AutomationControlled',
-    '--js-flags=--max-old-space-size=96',
+    '--js-flags=--max-old-space-size=256',
     '--disable-extensions',
     '--no-first-run',
     '--no-default-browser-check',
@@ -605,7 +623,7 @@ def children_rss_mb():
     return total_kb / 1024.0
 
 async def launch_context(p):
-    """Пытаемся новый headless (--headless=new), при неудаче — классический."""
+    """Запуск браузера. Режим headless переключается супервизором после провалов капчи."""
     os.makedirs(USER_DATA_DIR, exist_ok=True)
     cleanup_profile_locks()
 
@@ -616,18 +634,24 @@ async def launch_context(p):
         ignore_https_errors=False,
     )
 
-    try:
-        ctx = await p.chromium.launch_persistent_context(
-            headless=False,
-            args=['--headless=new'] + BASE_ARGS,
-            **opts
-        )
-        log.info("[Browser] Запущен новый headless-режим (--headless=new).")
-        return ctx
-    except Exception as e:
-        log.warning(f"[Browser] --headless=new недоступен ({e}). Откат на классический headless.")
-        cleanup_profile_locks()
-        return await p.chromium.launch_persistent_context(headless=True, args=BASE_ARGS, **opts)
+    mode = BROWSER_MODE["mode"]
+
+    if mode == "new":
+        try:
+            ctx = await p.chromium.launch_persistent_context(
+                headless=False,
+                args=['--headless=new'] + BASE_ARGS,
+                **opts
+            )
+            log.info("[Browser] Запущен новый headless-режим (--headless=new).")
+            return ctx
+        except Exception as e:
+            log.warning(f"[Browser] --headless=new недоступен ({e}). Откат на классический headless.")
+            cleanup_profile_locks()
+            mode = "classic"
+
+    log.info("[Browser] Запуск классического headless-режима.")
+    return await p.chromium.launch_persistent_context(headless=True, args=BASE_ARGS, **opts)
 
 async def route_filter(route):
     """Режем только тяжёлое. Ресурсы капчи НЕ трогаем — без них чекбокс не рисуется."""
@@ -697,11 +721,12 @@ async def session_loop(page):
                 with state_lock:
                     METRICS["page_title"] = title
                 low = title.lower()
-                if any(x in low for x in ("just a moment", "attention required")):
+                if any(x in low for x in CF_TITLE_MARKERS):
                     with state_lock:
                         METRICS["cf_detected"] = True
                     if await bypass_cloudflare(page):
                         cf_failures = 0
+                        load_time = time.time()
                         continue
                     cf_failures += 1
                     if cf_failures >= 3:
@@ -869,6 +894,12 @@ async def run_supervisor():
                     reset_profile()
                     cf_streak = 0
                     pause = 10  # даём Cloudflare остыть после смены отпечатка
+                if cf_streak in (1, 2):
+                    # пробуем другой режим рендеринга: в классическом headless виджет иногда рисуется
+                    new_mode = "classic" if BROWSER_MODE["mode"] == "new" else "new"
+                    if BROWSER_MODE["mode"] != new_mode:
+                        BROWSER_MODE["mode"] = new_mode
+                        log.warning(f"[Supervisor] Переключение режима браузера на '{new_mode}'.")
             else:
                 cf_streak = 0
 
