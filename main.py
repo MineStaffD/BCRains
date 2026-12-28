@@ -1,15 +1,15 @@
-import os
-import gc
-import json
-import time
-import asyncio
-import logging
-import threading
-from datetime import datetime
-import requests
-from flask import Flask, jsonify, request
-from playwright.async_api import async_playwright
-from playwright_stealth import stealth_async
+# import os
+# import gc
+# import json
+# import time
+# import asyncio
+# import logging
+# import threading
+# from datetime import datetime
+# import requests
+# from flask import Flask, jsonify, request
+# from playwright.async_api import async_playwright
+# from playwright_stealth import stealth_async
 
 # ==================== НАСТРОЙКИ ====================
 WORKER_WEBHOOK_URL = os.getenv("WORKER_WEBHOOK_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
