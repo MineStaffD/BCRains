@@ -9,7 +9,7 @@ import threading
 import subprocess
 from datetime import datetime
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, Response
 from playwright.async_api import async_playwright
 from stealth import apply_stealth
 
@@ -19,7 +19,7 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf8"
+CODE_VERSION = "2026.12.28-cf9"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
@@ -207,6 +207,24 @@ def set_status():
 @app.route('/health', methods=['GET'])
 def health():
     return jsonify({"status": "ok"}), 200
+
+@app.route('/diag/shot', methods=['GET'])
+def diag_shot():
+    try:
+        with open('/tmp/cf_debug.png', 'rb') as f:
+            data = f.read()
+        return Response(data, mimetype='image/png', headers={'Cache-Control': 'no-cache'})
+    except Exception:
+        return jsonify({"error": "нет скриншота"}), 404
+
+@app.route('/diag/html', methods=['GET'])
+def diag_html():
+    try:
+        with open('/tmp/cf_debug.html', 'r', encoding='utf-8', errors='ignore') as f:
+            data = f.read()
+        return Response(data, mimetype='text/html', headers={'Cache-Control': 'no-cache'})
+    except Exception:
+        return jsonify({"error": "нет html"}), 404
 
 def run_flask():
     app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
@@ -554,9 +572,22 @@ async def _bypass_cloudflare(page):
         note = "виджет есть" if has_widget else "виджета нет"
         if note and attempt % 10 == 0:
             log.info(f"🛡 [CF] Ждём: {note}, прошло {int(time.time() - (deadline - CF_BUDGET))}с / {CF_BUDGET}с")
+        # Лёгкое движение мыши, как у живого пользователя — иногда помогает Turnstile
+        try:
+            await page.mouse.move(250 + (attempt * 37) % 600, 200 + (attempt * 53) % 320, steps=4)
+        except Exception:
+            pass
         await asyncio.sleep(2)
 
     log.warning(f"🛡 [CF] Капча не прожата за {CF_BUDGET}с (попыток: {attempt}, виджет: {'да' if saw_widget else 'нет'}).")
+    try:
+        await page.screenshot(path="/tmp/cf_debug.png", timeout=5000)
+        html = await page.content()
+        with open("/tmp/cf_debug.html", "w", encoding="utf-8") as f:
+            f.write(html)
+        log.info("🛡 [CF] Диагностика сохранена: /diag/shot и /diag/html")
+    except Exception:
+        pass
     return False
 
 async def bypass_cloudflare(page):
@@ -674,7 +705,15 @@ async def launch_context(p):
         viewport={"width": 1280, "height": 720},
         java_script_enabled=True,
         ignore_https_errors=False,
+        locale="en-US",
+        # Render Oregon (cf-ray -PDX): часовой пояс под регион IP
+        timezone_id="America/Los_Angeles",
     )
+    # В headless Playwright подставляет HeadlessChrome/... в UA — CF это палит
+    ua_opts = dict(opts, user_agent=(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+    ))
 
     if engine_name == "firefox":
         log.info("[Browser] Запуск Firefox (headless).")
@@ -704,7 +743,7 @@ async def launch_context(p):
                 headless=False,
                 args=['--headless=new'] + BASE_ARGS,
                 timeout=60000,
-                **opts
+                **ua_opts
             )
             log.info("[Browser] Запущен новый headless-режим Chromium (--headless=new).")
             return ctx
@@ -713,7 +752,7 @@ async def launch_context(p):
             cleanup_profile_locks(engine_name)
 
     log.info("[Browser] Запуск классического headless-режима Chromium.")
-    return await p.chromium.launch_persistent_context(headless=True, args=BASE_ARGS, timeout=60000, **opts)
+    return await p.chromium.launch_persistent_context(headless=True, args=BASE_ARGS, timeout=60000, **ua_opts)
 
 # ==================== БРАУЗЕР ====================
 async def session_loop(page):
