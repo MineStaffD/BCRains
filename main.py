@@ -1,15 +1,15 @@
-# import os
-# import gc
-# import json
-# import time
-# import asyncio
-# import logging
-# import threading
-# from datetime import datetime
-# import requests
-# from flask import Flask, jsonify, request
-# from playwright.async_api import async_playwright
-# from playwright_stealth import stealth_async
+import os
+import gc
+import json
+import time
+import asyncio
+import logging
+import threading
+from datetime import datetime
+import requests
+from flask import Flask, jsonify, request
+from playwright.async_api import async_playwright
+from stealth import apply_stealth
 
 # ==================== НАСТРОЙКИ ====================
 WORKER_WEBHOOK_URL = os.getenv("WORKER_WEBHOOK_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
@@ -17,11 +17,11 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf3"
+CODE_VERSION = "2026.12.28-cf5"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
-SILENCE_LIMIT = 90            # тишина игрового сокета до мягкой перезагрузки, сек
-CF_BUDGET = 90                # сколько ждём managed-challenge, не сбрасывая его
+SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
+CF_BUDGET = 180               # managed-challenge на Free Render решается 50-80с, даём запас
 MAX_SILENT_RELOADS = 3        # столько перезагрузок подряд -> полный перезапуск браузера
 MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "330"))  # порог памяти Chromium: 512 МБ Free минус Flask+Python
 
@@ -70,10 +70,21 @@ METRICS = {
     "sockets": {},
     "cf_bypass_active": False
 }
+
+_cf_task = None
 state_lock = threading.Lock()
 
-# Режим headless переключается супервизором, если виджет капчи не рисуется
-BROWSER_MODE = {"mode": "new"}
+# Режим браузера переключается супервизором после провалов капчи.
+# Прогон probe (2-й круг): Chromium проходит за 77-80с независимо от stealth,
+# viewport 1366x768 проваливается, поэтому держим 1280x720.
+BROWSER_MODE = {"engine": "chromium", "headless": "new"}
+
+# Порядок стратегий при провалах капчи
+BROWSER_STRATEGIES = [
+    ("chromium", "new"),      # probe: 78.3с
+    ("chromium", "classic"),  # probe: 77.7с
+    ("firefox", "classic"),   # probe: 48.9с (1-й круг)
+]
 
 def parse_scrap(val):
     try:
@@ -548,16 +559,27 @@ async def _bypass_cloudflare(page):
     return False
 
 async def bypass_cloudflare(page):
-    """Единая точка входа: не даём двум обходам капчи (цикл + сокет) работать одновременно."""
-    with state_lock:
-        if METRICS["cf_bypass_active"]:
-            return False
-        METRICS["cf_bypass_active"] = True
-    try:
-        return await _bypass_cloudflare(page)
-    finally:
+    """Единая точка входа в обход капчи.
+
+    Раньше второй одновременный вызов возвращал False, и основной цикл принимал
+    это за провал капчи и перезагружал страницу, сбрасывая челлендж. Теперь
+    второй вызов ждёт результата уже идущего обхода.
+    """
+    global _cf_task
+    if _cf_task is not None and not _cf_task.done():
+        return await _cf_task
+
+    async def _run():
         with state_lock:
-            METRICS["cf_bypass_active"] = False
+            METRICS["cf_bypass_active"] = True
+        try:
+            return await _bypass_cloudflare(page)
+        finally:
+            with state_lock:
+                METRICS["cf_bypass_active"] = False
+
+    _cf_task = asyncio.ensure_future(_run())
+    return await _cf_task
 
 # ==================== БРАУЗЕР ====================
 BASE_ARGS = [
@@ -578,10 +600,18 @@ BASE_ARGS = [
     '--disable-features=Translate,MediaRouter,OptimizationHints',
 ]
 
-def cleanup_profile_locks():
+def profile_dir(engine=None):
+    """У Firefox формат профиля другой — держим его в отдельной папке."""
+    engine = engine or BROWSER_MODE.get("engine", "chromium")
+    if engine == "firefox":
+        return USER_DATA_DIR + "_firefox"
+    return USER_DATA_DIR
+
+def cleanup_profile_locks(engine=None):
     """Убирает lock-файлы профиля: после падения Chromium они блокируют запуск."""
+    base = profile_dir(engine)
     for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
-        path = os.path.join(USER_DATA_DIR, name)
+        path = os.path.join(base, name)
         try:
             if os.path.islink(path) or os.path.isfile(path):
                 os.remove(path)
@@ -592,15 +622,16 @@ def cleanup_profile_locks():
 def reset_profile():
     """Пересоздаёт профиль: битый/подозрительный отпечаток после падений только мешает капче."""
     import shutil
-    try:
-        if os.path.isdir(USER_DATA_DIR):
-            shutil.rmtree(USER_DATA_DIR, ignore_errors=True)
-            log.warning("[Browser] Профиль браузера пересоздан.")
-    except Exception as e:
-        log.error(f"[Browser] Не удалось пересоздать профиль: {e}")
+    for base in (USER_DATA_DIR, USER_DATA_DIR + "_firefox"):
+        try:
+            if os.path.isdir(base):
+                shutil.rmtree(base, ignore_errors=True)
+                log.warning("[Browser] Профиль браузера пересоздан.")
+        except Exception as e:
+            log.error(f"[Browser] Не удалось пересоздать профиль: {e}")
 
 def children_rss_mb():
-    """Суммарный ТЕКУЩИЙ RSS процессов Chromium в МБ (на Render нет resource модуля-лимита)."""
+    """Суммарный ТЕКУЩИЙ RSS процессов браузера в МБ (на Render нет resource модуля-лимита)."""
     total_kb = 0
     try:
         for pid in os.listdir("/proc"):
@@ -609,7 +640,7 @@ def children_rss_mb():
             try:
                 with open(f"/proc/{pid}/cmdline", "rb") as f:
                     cmd = f.read().decode("utf-8", "ignore")
-                if "chrom" not in cmd.lower() and USER_DATA_DIR not in cmd:
+                if "chrom" not in cmd.lower() and "firefox" not in cmd.lower() and USER_DATA_DIR not in cmd:
                     continue
                 with open(f"/proc/{pid}/status", "r") as f:
                     for line in f:
@@ -623,34 +654,42 @@ def children_rss_mb():
     return total_kb / 1024.0
 
 async def launch_context(p):
-    """Запуск браузера. Режим headless переключается супервизором после провалов капчи."""
-    os.makedirs(USER_DATA_DIR, exist_ok=True)
-    cleanup_profile_locks()
+    """Запуск браузера. Движок и режим переключаются супервизором после провалов капчи.
+
+    У каждого движка своя папка профиля: формат профилей Chromium и Firefox разный.
+    """
+    engine_name = BROWSER_MODE["engine"]
+    headless = BROWSER_MODE["headless"]
+
+    udir = profile_dir(engine_name)
+    os.makedirs(udir, exist_ok=True)
+    cleanup_profile_locks(engine_name)
 
     opts = dict(
-        user_data_dir=USER_DATA_DIR,
+        user_data_dir=udir,
         viewport={"width": 1280, "height": 720},
         java_script_enabled=True,
         ignore_https_errors=False,
     )
 
-    mode = BROWSER_MODE["mode"]
+    if engine_name == "firefox":
+        log.info("[Browser] Запуск Firefox (headless).")
+        return await p.firefox.launch_persistent_context(headless=True, **opts)
 
-    if mode == "new":
+    if headless == "new":
         try:
             ctx = await p.chromium.launch_persistent_context(
                 headless=False,
                 args=['--headless=new'] + BASE_ARGS,
                 **opts
             )
-            log.info("[Browser] Запущен новый headless-режим (--headless=new).")
+            log.info("[Browser] Запущен новый headless-режим Chromium (--headless=new).")
             return ctx
         except Exception as e:
             log.warning(f"[Browser] --headless=new недоступен ({e}). Откат на классический headless.")
-            cleanup_profile_locks()
-            mode = "classic"
+            cleanup_profile_locks(engine_name)
 
-    log.info("[Browser] Запуск классического headless-режима.")
+    log.info("[Browser] Запуск классического headless-режима Chromium.")
     return await p.chromium.launch_persistent_context(headless=True, args=BASE_ARGS, **opts)
 
 async def route_filter(route):
@@ -727,6 +766,9 @@ async def session_loop(page):
                     if await bypass_cloudflare(page):
                         cf_failures = 0
                         load_time = time.time()
+                        with state_lock:
+                            METRICS["last_any_frame_time"] = 0
+                            METRICS["last_game_frame_time"] = 0
                         continue
                     cf_failures += 1
                     if cf_failures >= 3:
@@ -754,12 +796,17 @@ async def session_loop(page):
             # 3. Контроль тишины: живой сокет = любой кадр, не только рейн (heartbeat)
             with state_lock:
                 last_any = METRICS["last_any_frame_time"]
+                cf_busy = METRICS.get("cf_detected") or METRICS.get("cf_bypass_active")
 
             reference = last_any if last_any > 0 else load_time
             silence = now - reference
 
             if last_any > 0 and silence < 60:
                 silent_reloads = 0
+
+            if cf_busy:
+                # Идёт челлендж Cloudflare — перезагрузка сбросит его, не трогаем
+                continue
 
             if silence > SILENCE_LIMIT:
                 silent_reloads += 1
@@ -794,7 +841,7 @@ async def run_single_session():
         try:
             context = await launch_context(p)
             page = context.pages[0] if context.pages else await context.new_page()
-            await stealth_async(page)
+            await apply_stealth(page)
             await page.route("**/*", route_filter)
 
             def on_websocket(ws):
@@ -802,10 +849,11 @@ async def run_single_session():
                 register_socket(url)
 
                 if is_cf_socket(url):
+                    # Только помечаем. Обход запускает основной цикл; раньше здесь
+                    # создавалась параллельная задача, и цикл принимал её за провал.
                     log.info(f"🛡 [CF] Сокет капчи: {url[:80]}")
                     with state_lock:
                         METRICS["cf_detected"] = True
-                    asyncio.ensure_future(bypass_cloudflare(page))
                     return
 
                 log.info(f"WebSocket подключен: {url}")
@@ -885,7 +933,8 @@ async def run_supervisor():
                 METRICS["last_error"] = msg
                 METRICS["ws_connected"] = False
 
-            # Самовосстановление: подряд идущие провалы капчи -> новый профиль браузера
+            # Самовосстановление по результатам probe:
+            # 07 firefox+stealth прошёл за 49с, 03/02/05 chromium+stealth за 69-74с, без stealth — провал.
             pause = 3
             if "Cloudflare" in msg or "капч" in msg.lower():
                 cf_streak += 1
@@ -894,12 +943,11 @@ async def run_supervisor():
                     reset_profile()
                     cf_streak = 0
                     pause = 10  # даём Cloudflare остыть после смены отпечатка
-                if cf_streak in (1, 2):
-                    # пробуем другой режим рендеринга: в классическом headless виджет иногда рисуется
-                    new_mode = "classic" if BROWSER_MODE["mode"] == "new" else "new"
-                    if BROWSER_MODE["mode"] != new_mode:
-                        BROWSER_MODE["mode"] = new_mode
-                        log.warning(f"[Supervisor] Переключение режима браузера на '{new_mode}'.")
+
+                strategy = BROWSER_STRATEGIES[cf_streak % len(BROWSER_STRATEGIES)]
+                if BROWSER_MODE["engine"] != strategy[0] or BROWSER_MODE["headless"] != strategy[1]:
+                    BROWSER_MODE["engine"], BROWSER_MODE["headless"] = strategy
+                    log.warning(f"[Supervisor] Переключение на {strategy[0]}/{strategy[1]}.")
             else:
                 cf_streak = 0
 
