@@ -19,7 +19,7 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onren
 PORT = int(os.getenv("PORT", 8080))
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.28-cf13"
+CODE_VERSION = "2026.12.29-cf14"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
 SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
@@ -210,6 +210,22 @@ def set_status():
         data = dict(RAIN_STATE)
 
     return jsonify({"status": "ok", "success": True, "active": data.get("active")}), 200
+
+@app.route('/', methods=['GET'])
+def index():
+    """Корень: cron-пинг Render бьёт сюда, без него отдавался 404."""
+    with state_lock:
+        data = {
+            "status": "ok",
+            "service": "bc-sniffer",
+            "code_version": CODE_VERSION,
+            "ws_connected": METRICS["ws_connected"],
+            "ws_url": METRICS["ws_url"],
+            "page_title": METRICS["page_title"],
+            "cf_detected": METRICS["cf_detected"],
+            "rain_active": RAIN_STATE["active"],
+        }
+    return jsonify(data), 200
 
 @app.route('/health', methods=['GET'])
 def health():
