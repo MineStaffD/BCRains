@@ -3,6 +3,7 @@ import gc
 import json
 import time
 import shutil
+import hashlib
 import asyncio
 import logging
 import threading
@@ -10,22 +11,28 @@ import subprocess
 from datetime import datetime
 import requests
 from flask import Flask, jsonify, request, Response
-from playwright.async_api import async_playwright
 from stealth import apply_stealth
 
 # ==================== НАСТРОЙКИ ====================
 WORKER_WEBHOOK_URL = os.getenv("WORKER_WEBHOOK_URL", "https://mybcbot.minestaffd.workers.dev/ws-event")
-RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://bc-sniffer.onrender.com")
 PORT = int(os.getenv("PORT", 8080))
+APP_URL = os.getenv("APP_URL") or os.getenv("PUBLIC_URL") or f"http://127.0.0.1:{PORT}"
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.29-cf14"
+CODE_VERSION = "2026.12.30-cf15"
 HOME_URL = "https://bandit.camp"
-LOAD_TIMEOUT = 45000          # таймаут открытия страницы, мс
-SILENCE_LIMIT = 150           # тишина сокета до мягкой перезагрузки, сек (капча решается до 80с)
-CF_BUDGET = int(os.getenv("CF_BUDGET", "120"))   # managed-challenge проходит за 50-80с, ждём до 120с
-MAX_SILENT_RELOADS = 3        # столько перезагрузок подряд -> полный перезапуск браузера
-MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "0"))    # 0 = контроль памяти отключён (OOM ловит сам Render)
+LOAD_TIMEOUT = 45000
+SILENCE_LIMIT = 150
+CF_BUDGET = int(os.getenv("CF_BUDGET", "120"))
+MAX_SILENT_RELOADS = 3
+MAX_RSS_MB = int(os.getenv("MAX_RSS_MB", "0"))
+RESTART_AFTER_RAIN = os.getenv("RESTART_AFTER_RAIN", "1").lower() not in ("0", "false", "no")
+RAIN_RESTART_DELAY = 15
+STATE_FILE = "/tmp/bc_rain_state.json"
+DEFAULT_RAIN_DURATION = 180
+
+class RestartRequested(Exception):
+    pass
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,10 +78,13 @@ METRICS = {
     "last_any_frame_time": 0,
     "sockets": {},
     "foreign_ws_time": 0,
-    "cf_bypass_active": False
+    "rain_resumed": False
 }
 
 _cf_task = None
+_restart_deadline = None
+_seen_frames = {}
+FRAME_DEDUP_TTL = 8
 state_lock = threading.Lock()
 
 # В Docker headless Chromium капчу не проходит, а Firefox не стартует (таймаут 180с).
@@ -250,16 +260,16 @@ def diag_html():
         return jsonify({"error": "нет html"}), 404
 
 def run_flask():
-    app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False)
+    app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False, threaded=True)
 
 def keep_alive_worker():
     time.sleep(30)
     while True:
         try:
-            requests.get(f"{RENDER_EXTERNAL_URL}/health", timeout=10)
+            requests.get(f"{APP_URL}/health", timeout=10)
         except Exception:
             pass
-        time.sleep(240)
+        time.sleep(120)
 
 # ==================== ОТПРАВКА В WORKER ====================
 def send_to_worker(event_name, data):
@@ -274,43 +284,218 @@ def send_to_worker(event_name, data):
     threading.Thread(target=_send, daemon=True).start()
 
 # ==================== ОБРАБОТЧИКИ РЕЙНА ====================
-def handle_rain_start(data):
+def _to_ms(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            value = float(s.replace(",", "."))
+        except Exception:
+            try:
+                return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000)
+            except Exception:
+                return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        if v <= 0:
+            return None
+        if v >= 1e11:
+            return int(v)
+        if v >= 1e9:
+            return int(v * 1000)
+    return None
+
+def _event_time_ms(data):
+    if not isinstance(data, dict):
+        return None
+    for key in ("startedAt", "started_at", "startTime", "start_time", "createdAt", "created_at",
+                "timestamp", "time", "date", "at"):
+        if key in data:
+            t = _to_ms(data.get(key))
+            if t:
+                return t
+    for key in ("rain", "data", "meta"):
+        nested = data.get(key)
+        if isinstance(nested, dict):
+            t = _event_time_ms(nested)
+            if t:
+                return t
+    return None
+
+def _save_rain_state_locked():
+    try:
+        if not RAIN_STATE["active"]:
+            if os.path.exists(STATE_FILE):
+                os.remove(STATE_FILE)
+            return
+        payload = {
+            "active": True,
+            "amount": RAIN_STATE["amount"],
+            "startedAt": RAIN_STATE["startedAt"],
+            "duration": RAIN_STATE["duration"],
+        }
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+
+def restore_rain_state():
+    try:
+        if not os.path.isfile(STATE_FILE):
+            return
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return
+    now_ms = int(time.time() * 1000)
+    started = int(data.get("startedAt") or 0)
+    duration = int(data.get("duration") or DEFAULT_RAIN_DURATION)
+    if data.get("active") and started and now_ms < started + duration * 1000:
+        remaining = int((started + duration * 1000 - now_ms) / 1000)
+        with state_lock:
+            RAIN_STATE["active"] = True
+            RAIN_STATE["status"] = "Active"
+            RAIN_STATE["amount"] = float(data.get("amount") or 0)
+            RAIN_STATE["duration"] = duration
+            RAIN_STATE["startedAt"] = started
+            METRICS["rain_resumed"] = True
+            METRICS["last_rain_amount"] = RAIN_STATE["amount"]
+        log.info(f"🌧 [State] Восстановлен идущий рейн: ${RAIN_STATE['amount']:.2f}, осталось {remaining}с")
+    else:
+        try:
+            os.remove(STATE_FILE)
+        except Exception:
+            pass
+
+def _schedule_restart_after_rain():
+    global _restart_deadline
+    if RESTART_AFTER_RAIN:
+        _restart_deadline = time.time() + RAIN_RESTART_DELAY
+        log.info(f"[Restart] Перезапуск браузера через {RAIN_RESTART_DELAY}с после рейна.")
+
+def _cancel_rain_restart():
+    global _restart_deadline
+    _restart_deadline = None
+
+def handle_rain_start(data, inferred=False):
+    if not isinstance(data, dict):
+        data = {}
+    now_ms = int(time.time() * 1000)
+    raw_val = data.get("value")
+    if raw_val is None:
+        raw_val = data.get("amount", 0)
+    if not raw_val:
+        for key in ("total", "sum", "pot", "bank"):
+            if data.get(key):
+                raw_val = data.get(key)
+                break
+    amount = parse_scrap(raw_val)
+
+    try:
+        raw_dur = float(data.get("duration", data.get("durationMs", data.get("duration_ms", DEFAULT_RAIN_DURATION * 1000))))
+    except Exception:
+        raw_dur = float(DEFAULT_RAIN_DURATION * 1000)
+    duration = int(raw_dur / 1000) if raw_dur > 1000 else int(raw_dur)
+    if duration <= 0:
+        duration = DEFAULT_RAIN_DURATION
+    duration = max(30, min(duration, 1800))
+
+    started_ms = _event_time_ms(data) or now_ms
+    ends = _to_ms(data.get("endsAt") or data.get("ends_at") or data.get("endTime") or data.get("end_time"))
+    if ends and ends > started_ms:
+        derived = int((ends - started_ms) / 1000)
+        if 30 <= derived <= 1800:
+            duration = derived
+    elapsed = max(0.0, (now_ms - started_ms) / 1000.0)
+
+    if elapsed > duration + 5:
+        log.info(f"[WS] Пропущено старое событие рейна: начался {elapsed:.0f}с назад при длительности {duration}с.")
+        return
+
+    late = elapsed > 3
+    remaining = max(1, int(round(duration - elapsed))) if late else duration
+
     with state_lock:
         if RAIN_STATE["manualOverride"]:
             log.info("[WS] Реальный рейн! Сброс ручного оверрайда.")
             RAIN_STATE["manualOverride"] = False
+        cur_started = RAIN_STATE.get("startedAt")
+        same_start = RAIN_STATE["active"] and cur_started and abs(int(cur_started) - int(started_ms)) < 5000
+        same_payload = (RAIN_STATE["active"] and not late
+                        and abs(RAIN_STATE["amount"] - amount) < 0.01
+                        and RAIN_STATE.get("duration") == duration)
+        if not inferred and (same_start or same_payload):
+            duplicate = True
+        else:
+            duplicate = False
+            RAIN_STATE["active"] = True
+            RAIN_STATE["status"] = "Active"
+            RAIN_STATE["amount"] = amount
+            RAIN_STATE["duration"] = duration
+            RAIN_STATE["startedAt"] = started_ms
+            METRICS["last_rain_time"] = datetime.now().strftime("%H:%M:%S")
+            METRICS["last_rain_amount"] = amount
+            _save_rain_state_locked()
 
-        raw_val = data.get("value") or data.get("amount", 0)
-        amount = parse_scrap(raw_val)
-
-        try:
-            raw_dur = float(data.get("duration", 180000))
-        except Exception:
-            raw_dur = 180000.0
-        duration = int(raw_dur / 1000) if raw_dur > 1000 else int(raw_dur)
-        duration = max(30, min(duration, 1800))
-
-        RAIN_STATE["active"] = True
-        RAIN_STATE["status"] = "Active"
-        RAIN_STATE["amount"] = amount
-        RAIN_STATE["duration"] = duration
-        RAIN_STATE["startedAt"] = int(time.time() * 1000)
-
-        METRICS["last_rain_time"] = datetime.now().strftime("%H:%M:%S")
-        METRICS["last_rain_amount"] = amount
-
-    log.info(f"🌧 [WS] НАЧАЛСЯ РЕЙН! Сумма: ${amount:.2f} | Длительность: {duration}с")
-    send_to_worker("start", {"amount": amount, "duration": duration})
+    if duplicate:
+        return
+    _cancel_rain_restart()
+    if inferred:
+        log.info(f"🌧 [WS] РЕЙН ПОДХВАЧЕН: сумма ${amount:.2f} | длительность {duration}с")
+        send_to_worker("start", {"amount": amount, "duration": duration})
+    elif late:
+        log.info(f"🌧 [WS] РЕЙН УЖЕ ИДЁТ! Сумма: ${amount:.2f} | длительность {duration}с, осталось {remaining}с")
+        send_to_worker("start", {"amount": amount, "duration": remaining})
+    else:
+        log.info(f"🌧 [WS] НАЧАЛСЯ РЕЙН! Сумма: ${amount:.2f} | Длительность: {duration}с")
+        send_to_worker("start", {"amount": amount, "duration": duration})
 
 def handle_rain_tip(data):
+    if not isinstance(data, dict):
+        data = {}
+    raw_tip = data.get("value")
+    if raw_tip is None:
+        raw_tip = data.get("amount", 0)
+    if not raw_tip:
+        for key in ("tip", "tipAmount", "tip_amount"):
+            if data.get(key):
+                raw_tip = data.get(key)
+                break
+    tip_amount = parse_scrap(raw_tip)
+    ts = _event_time_ms(data)
+    now_ms = int(time.time() * 1000)
+    if ts and now_ms - ts > 15 * 60 * 1000:
+        log.info("[WS] Пропущено старое событие доната.")
+        return
+    with state_lock:
+        active = RAIN_STATE["active"]
+    if not active:
+        started_ms = ts or now_ms
+        with state_lock:
+            RAIN_STATE["active"] = True
+            RAIN_STATE["status"] = "Active"
+            RAIN_STATE["amount"] = round(tip_amount, 2)
+            RAIN_STATE["duration"] = DEFAULT_RAIN_DURATION
+            RAIN_STATE["startedAt"] = int(started_ms)
+            METRICS["last_rain_time"] = datetime.now().strftime("%H:%M:%S")
+            METRICS["last_rain_amount"] = RAIN_STATE["amount"]
+            _save_rain_state_locked()
+        _cancel_rain_restart()
+        log.info(f"🌧 [WS] РЕЙН УЖЕ ШЁЛ — подхвачен по донату ${tip_amount:.2f}")
+        send_to_worker("start", {"amount": round(tip_amount, 2), "duration": DEFAULT_RAIN_DURATION})
+        return
     with state_lock:
         if not RAIN_STATE["active"]:
             return
-        raw_tip = data.get("value") or data.get("amount", 0)
-        tip_amount = parse_scrap(raw_tip)
         RAIN_STATE["amount"] = round(RAIN_STATE["amount"] + tip_amount, 2)
         total = RAIN_STATE["amount"]
         METRICS["last_rain_amount"] = total
+        _save_rain_state_locked()
 
     log.info(f"💸 [WS] ДОНАТ В РЕЙН! +${tip_amount:.2f} (Банк: ${total:.2f})")
     send_to_worker("tip", {"amount": total, "tip": tip_amount})
@@ -322,7 +507,9 @@ def handle_rain_finish():
         RAIN_STATE["active"] = False
         RAIN_STATE["status"] = "Finished"
         final_amount = RAIN_STATE["amount"]
+        _save_rain_state_locked()
 
+    _schedule_restart_after_rain()
     log.info("🔴 [WS] РЕЙН ОКОНЧЕН!")
     send_to_worker("finish", {"amount": final_amount})
 
@@ -355,11 +542,19 @@ def _collect_events(obj, out, depth=0):
 
     if isinstance(obj, dict):
         ev = obj.get("event")
+        if not isinstance(ev, str):
+            ev = obj.get("target")
         if isinstance(ev, str) and "rain" in ev.lower():
             data = obj.get("data")
+            if not isinstance(data, dict):
+                args = obj.get("arguments")
+                if isinstance(args, dict):
+                    data = args
+                elif isinstance(args, list) and len(args) == 1 and isinstance(args[0], dict):
+                    data = args[0]
             out.append((ev.strip(), data if isinstance(data, dict) else {}))
             return
-        for key in ("a", "messages", "msg", "data", "event", "arguments"):
+        for key in ("a", "messages", "msg", "data", "event", "arguments", "payload", "result"):
             if key in obj:
                 _collect_events(obj[key], out, depth + 1)
 
@@ -376,18 +571,41 @@ def parse_ws_payload(payload):
     _collect_events(obj, out)
     return out
 
+def _is_duplicate_frame(payload):
+    now = time.time()
+    key = hashlib.sha1(payload.encode("utf-8", "ignore")).hexdigest()
+    for k, ts in list(_seen_frames.items()):
+        if now - ts > FRAME_DEDUP_TTL:
+            _seen_frames.pop(k, None)
+    if key in _seen_frames:
+        return True
+    if len(_seen_frames) > 200:
+        _seen_frames.clear()
+    _seen_frames[key] = now
+    return False
+
 def handle_ws_frame(payload, ws_url):
     """Разбирает кадр и применяет найденные рейн-события. Возвращает количество."""
+    if _is_duplicate_frame(payload):
+        return 0
     events = parse_ws_payload(payload)
     hits = 0
     for name, data in events:
         lowered = name.lower()
-        if lowered in ("chat.rain", "chat.rain.start", "chat.rain.started"):
+        if lowered in ("chat.rain", "chat.rain.start", "chat.rain.started",
+                       "rain.start", "rain.started",
+                       "chat.rain.state", "chat.rain.status", "chat.rain.current",
+                       "rain.state", "rain.status", "rain.current"):
+            if data.get("active") is False or data.get("isActive") is False:
+                continue
             handle_rain_start(data)
-        elif lowered in ("chat.rain.tip", "chat.rain.tipped", "chat.rain.added"):
+        elif lowered in ("chat.rain.tip", "chat.rain.tipped", "chat.rain.added",
+                         "rain.tip", "rain.tipped", "rain.added"):
             handle_rain_tip(data)
         elif lowered in ("chat.rain.finished", "chat.rain.finish", "chat.rain.end",
-                         "chat.rain.ended", "rain.finish", "rain.finished"):
+                         "chat.rain.ended", "chat.rain.stop", "chat.rain.stopped",
+                         "rain.finish", "rain.finished", "rain.end", "rain.ended",
+                         "rain.stop", "rain.stopped"):
             handle_rain_finish()
         else:
             continue
@@ -414,16 +632,17 @@ async def watchdog_loop():
                 duration = RAIN_STATE.get("duration", 180)
                 if started:
                     elapsed = (time.time() * 1000 - started) / 1000.0
-                    # Живой сокет подтверждает рейн: не убиваем раньше времени
                     prev = METRICS["last_game_frame_time"]
                     live = (time.time() - prev) < 60 if prev > 0 else False
-                    grace = (duration * 2 + 30) if live else (duration + 10)
+                    grace = (duration + 30) if live else (duration + 10)
                     if elapsed > grace:
                         log.warning(f"[Watchdog] Время вышло ({elapsed:.0f}с > {grace:.0f}с). Завершаем.")
                         RAIN_STATE["active"] = False
                         RAIN_STATE["status"] = "Finished"
                         finished_amount = RAIN_STATE["amount"]
+                        _save_rain_state_locked()
         if finished_amount is not None:
+            _schedule_restart_after_rain()
             send_to_worker("finish", {"amount": finished_amount})
 
 # ==================== ОБХОД CLOUDFLARE ====================
@@ -841,7 +1060,6 @@ async def session_loop(page):
         log.info("Страница загружена. Сниффер слушает события...")
 
         load_time = time.time()
-        last_housekeeping = 0.0
         mem_over = 0
 
         while True:
@@ -850,9 +1068,16 @@ async def session_loop(page):
                 raise RuntimeError("Страница браузера закрыта")
             now = time.time()
 
+            with state_lock:
+                restart_at = _restart_deadline
+                rain_on = RAIN_STATE["active"]
+                cf_busy = METRICS.get("cf_detected") or METRICS.get("cf_bypass_active")
+            if restart_at and not rain_on and not cf_busy and now >= restart_at:
+                raise RestartRequested("Плановый перезапуск после рейна")
+
             # 1. Заголовок и капча
             try:
-                title = await page.title()
+                title = await asyncio.wait_for(page.title(), timeout=5)
                 with state_lock:
                     METRICS["page_title"] = title
                 low = title.lower()
@@ -968,13 +1193,9 @@ async def session_loop(page):
                 except Exception as e:
                     raise RuntimeError(f"Перезагрузка не удалась: {e}")
 
-            # 4. Периодическая уборка
-            if now - last_housekeeping > 60:
-                last_housekeeping = now
-                gc.collect()
-
 async def run_single_session():
     """Один жизненный цикл браузера. Супервизор перезапускает при любом сбое."""
+    from playwright.async_api import async_playwright
     async with async_playwright() as p:
         context = None
         try:
@@ -1026,11 +1247,13 @@ async def run_single_session():
                             sock["last_frame"] = now
 
                     if isinstance(payload, bytes):
+                        if b"rain" not in payload:
+                            return
                         try:
                             payload = payload.decode('utf-8', errors='ignore')
                         except Exception:
                             return
-                    if not any(k in payload for k in ("rain", "chat.rain")):
+                    elif "rain" not in payload:
                         return
                     try:
                         hits = handle_ws_frame(payload, url)
@@ -1059,10 +1282,12 @@ async def run_single_session():
                     await context.close()
                 except Exception:
                     pass
+            gc.collect()
 
 # ==================== ГЛАВНЫЙ СУПЕРВИЗОР ====================
 async def run_supervisor():
     """Бессмертный супервизор: никогда не завершает работу"""
+    global _restart_deadline
     asyncio.create_task(watchdog_loop())
     cf_streak = 0
     while True:
@@ -1072,6 +1297,15 @@ async def run_supervisor():
             await run_single_session()
             log.warning("Сессия завершилась. Перезапуск через 1с...")
             await asyncio.sleep(1)
+        except RestartRequested as e:
+            _restart_deadline = None
+            cf_streak = 0
+            log.info(f"[Supervisor] {e}: память освобождена, перезапуск через 2с...")
+            with state_lock:
+                METRICS["browser_restarts"] += 1
+                METRICS["ws_connected"] = False
+            gc.collect()
+            await asyncio.sleep(2)
         except Exception as e:
             msg = str(e)
             log.critical(f"Сбой сессии браузера: {msg}. Перезапуск через 3с...")
@@ -1146,6 +1380,9 @@ def ensure_display():
 
 if __name__ == "__main__":
     log.info(f"[Start] {CODE_VERSION}, Python {os.sys.version.split()[0]}, PORT={PORT}")
+
+    restore_rain_state()
+
     flask_thread = threading.Thread(target=run_flask, daemon=True)
     flask_thread.start()
 

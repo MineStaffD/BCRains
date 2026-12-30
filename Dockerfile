@@ -1,15 +1,13 @@
-FROM mcr.microsoft.com/playwright/python:v1.48.0-jammy
-
-ENV PYTHONUNBUFFERED=1
-
+FROM python:3.10-slim
 WORKDIR /app
-
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-RUN playwright install chromium firefox webkit
-
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends xvfb \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir -r requirements.txt \
+ && playwright install --with-deps chromium \
+ && rm -rf /var/lib/apt/lists/*
 COPY main.py stealth.py ./
-
-EXPOSE 10000
-
+EXPOSE 8080
 CMD ["python", "main.py"]
