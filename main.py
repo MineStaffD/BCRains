@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 import shutil
+import signal
 import hashlib
 import asyncio
 import logging
@@ -20,7 +21,7 @@ PORT = int(os.getenv("PORT", 8080))
 APP_URL = os.getenv("APP_URL") or os.getenv("PUBLIC_URL") or f"http://127.0.0.1:{PORT}"
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.30-cf16"
+CODE_VERSION = "2026.12.30-cf17"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000
 SILENCE_LIMIT = 150
@@ -882,9 +883,12 @@ BASE_ARGS = [
     '--disable-setuid-sandbox',
     '--disable-dev-shm-usage',
     '--disable-gpu',
+    '--disable-software-rasterizer',
     '--use-gl=swiftshader',
     '--disable-blink-features=AutomationControlled',
     '--js-flags=--max-old-space-size=256',
+    '--renderer-process-limit=1',
+    '--blink-settings=imagesEnabled=false',
     '--disable-extensions',
     '--no-first-run',
     '--no-default-browser-check',
@@ -1379,9 +1383,64 @@ def ensure_display():
     log.warning("[Display] Xvfb не стартовал — будет headless.")
     return False
 
+def cleanup_orphans():
+    killed = 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        p = int(pid)
+        if p == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", "ignore").replace("\x00", " ")
+        except Exception:
+            continue
+        low = cmd.lower()
+        if ("render_chrome_profile" in low and ("chrom" in low or "firefox" in low)) or ("xvfb" in low and "1280x720x24" in low):
+            try:
+                os.kill(p, signal.SIGKILL)
+                killed += 1
+            except Exception:
+                pass
+    for n in range(99, 121):
+        lock = f"/tmp/.X{n}-lock"
+        if not os.path.exists(lock):
+            continue
+        alive = False
+        try:
+            with open(lock, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read().strip()
+            xpid = int(text.split()[0])
+            os.kill(xpid, 0)
+            alive = True
+        except Exception:
+            alive = False
+        if not alive:
+            for path in (lock, f"/tmp/.X11-unix/X{n}"):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+    if killed:
+        log.info(f"[Cleanup] Убито зависших процессов браузера/Xvfb: {killed}")
+    return killed
+
+def _on_terminate(signum, frame):
+    try:
+        log.info(f"[Stop] Сигнал {signum}, чистим процессы...")
+        cleanup_orphans()
+    except Exception:
+        pass
+    os._exit(0)
+
 if __name__ == "__main__":
     log.info(f"[Start] {CODE_VERSION}, Python {os.sys.version.split()[0]}, PORT={PORT}")
 
+    signal.signal(signal.SIGTERM, _on_terminate)
+    signal.signal(signal.SIGINT, _on_terminate)
+
+    cleanup_orphans()
     restore_rain_state()
 
     flask_thread = threading.Thread(target=run_flask, daemon=True)
