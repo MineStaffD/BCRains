@@ -2,6 +2,7 @@ import os
 import gc
 import json
 import time
+import uuid
 import shutil
 import hashlib
 import asyncio
@@ -19,7 +20,7 @@ PORT = int(os.getenv("PORT", 8080))
 APP_URL = os.getenv("APP_URL") or os.getenv("PUBLIC_URL") or f"http://127.0.0.1:{PORT}"
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.30-cf15"
+CODE_VERSION = "2026.12.30-cf16"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000
 SILENCE_LIMIT = 150
@@ -894,12 +895,13 @@ BASE_ARGS = [
     '--disable-features=Translate,MediaRouter,OptimizationHints',
 ]
 
+PROFILE_BASE = f"{USER_DATA_DIR}_{uuid.uuid4().hex[:10]}"
+
 def profile_dir(engine=None):
-    """У Firefox формат профиля другой — держим его в отдельной папке."""
     engine = engine or BROWSER_MODE.get("engine", "chromium")
     if engine == "firefox":
-        return USER_DATA_DIR + "_firefox"
-    return USER_DATA_DIR
+        return PROFILE_BASE + "_firefox"
+    return PROFILE_BASE
 
 def cleanup_profile_locks(engine=None):
     """Убирает lock-файлы профиля: после падения Chromium они блокируют запуск."""
@@ -914,9 +916,8 @@ def cleanup_profile_locks(engine=None):
             pass
 
 def reset_profile():
-    """Пересоздаёт профиль: битый/подозрительный отпечаток после падений только мешает капче."""
     import shutil
-    for base in (USER_DATA_DIR, USER_DATA_DIR + "_firefox"):
+    for base in (PROFILE_BASE, PROFILE_BASE + "_firefox"):
         try:
             if os.path.isdir(base):
                 shutil.rmtree(base, ignore_errors=True)
