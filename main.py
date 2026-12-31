@@ -21,7 +21,7 @@ PORT = int(os.getenv("PORT", 8080))
 APP_URL = os.getenv("APP_URL") or os.getenv("PUBLIC_URL") or f"http://127.0.0.1:{PORT}"
 USER_DATA_DIR = "/tmp/render_chrome_profile"
 
-CODE_VERSION = "2026.12.30-cf17"
+CODE_VERSION = "2026.12.30-cf18"
 HOME_URL = "https://bandit.camp"
 LOAD_TIMEOUT = 45000
 SILENCE_LIMIT = 150
@@ -649,11 +649,12 @@ async def watchdog_loop():
 
 # ==================== ОБХОД CLOUDFLARE ====================
 TURNSTILE_SELECTORS = (
-    'input[type="checkbox"]',
     'label.ctp-checkbox-label',
+    'input[type="checkbox"]',
     '#challenge-stage input',
     '.cb-lb input',
     'div[role="checkbox"]',
+    'text=Verify you are human',
 )
 
 CF_TITLE_MARKERS = (
@@ -661,11 +662,154 @@ CF_TITLE_MARKERS = (
     "attention required",
     "you have been blocked",
     "checking your browser",
+    "performing security verification",
+    "security verification",
+    "verify you are human",
     "один момент",
     "подождите",
     "проверка безопасности",
     "доступ ограничен",
 )
+
+BODY_MARKERS = (
+    "verify you are human",
+    "performing security verification",
+    "verifying you are human",
+    "security service to protect against malicious bots",
+    "проверьте, что вы человек",
+    "проверка безопасности",
+)
+
+CF_PASS_MARKERS = (
+    "verification successful",
+    "verify success",
+    "success! you are human",
+)
+
+WIDGET_FRAME_HINTS = ("challenges.cloudflare.com", "challenge-platform", "turnstile", "cdn-cgi")
+
+async def _page_body_text(page, limit=3000):
+    try:
+        return await asyncio.wait_for(
+            page.evaluate(
+                "(document.body ? (document.body.innerText || '') : '').slice(0, %d)" % limit
+            ),
+            timeout=2,
+        )
+    except Exception:
+        return ""
+
+async def _page_body_challenge(page):
+    body = (await _page_body_text(page)).lower()
+    if any(x in body for x in CF_PASS_MARKERS):
+        return False
+    return any(x in body for x in BODY_MARKERS)
+
+async def _frame_body_text(frame):
+    try:
+        return await asyncio.wait_for(
+            frame.evaluate("document.body ? (document.body.innerText || '').slice(0, 1000) : ''"),
+            timeout=0.8,
+        )
+    except Exception:
+        return ""
+
+async def _widget_frames(page):
+    items = []
+    try:
+        frames = list(page.frames)
+        main = page.main_frame
+    except Exception:
+        return items
+    for frame in frames[:12]:
+        if frame is main:
+            continue
+        furl = (frame.url or "").lower()
+        hinted_url = any(x in furl for x in WIDGET_FRAME_HINTS)
+        text = (await _frame_body_text(frame)).lower()
+        if not hinted_url and "verify" not in text and "human" not in text:
+            continue
+        box = None
+        try:
+            el = await asyncio.wait_for(frame.frame_element(), timeout=2)
+            box = await asyncio.wait_for(el.bounding_box(), timeout=1.5)
+        except Exception:
+            box = None
+        items.append({"frame": frame, "url": furl, "text": text, "box": box})
+    return items
+
+def _pick_widget(items):
+    visible = [it for it in items if it["box"] and it["box"]["width"] >= 80]
+    for it in visible:
+        if "verify you are human" in it["text"] or "verify" in it["text"]:
+            return it
+    if visible:
+        visible.sort(key=lambda it: it["box"]["width"] * it["box"]["height"])
+        return visible[0]
+    for it in items:
+        if it["box"]:
+            return it
+    return None
+
+WIDGET_CLICK_JS = """
+(() => {
+    const found = [];
+    const scan = (root) => {
+        let nodes = [];
+        try { nodes = root.querySelectorAll('*'); } catch (e) { return; }
+        for (const el of nodes) {
+            try {
+                const tag = (el.tagName || '').toUpperCase();
+                const role = el.getAttribute ? (el.getAttribute('role') || '') : '';
+                let prio = -1;
+                if (tag === 'INPUT' && ((el.type || '').toLowerCase() === 'checkbox' || !el.type)) prio = 0;
+                else if (role === 'checkbox') prio = 1;
+                else if (tag === 'LABEL') prio = 2;
+                else if (tag === 'BUTTON') prio = 3;
+                if (prio >= 0) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width >= 8 && r.height >= 8 && r.left >= 0 && r.top >= 0) {
+                        found.push({ x: r.left + r.width / 2, y: r.top + r.height / 2, tag: tag, prio: prio });
+                    }
+                }
+                if (el.shadowRoot) scan(el.shadowRoot);
+            } catch (e) {}
+        }
+    };
+    scan(document);
+    found.sort((a, b) => a.prio - b.prio || a.x - b.x || a.y - b.y);
+    if (!found.length) return null;
+    const br = document.body ? document.body.getBoundingClientRect() : { left: 0, top: 0 };
+    return { x: found[0].x, y: found[0].y, tag: found[0].tag, bx: br.left, by: br.top };
+})()
+"""
+
+PAGE_IFRAME_JS = """
+(() => {
+    const out = [];
+    const scan = (root) => {
+        let frames = [];
+        try { frames = root.querySelectorAll('iframe'); } catch (e) {}
+        for (const el of frames) {
+            try {
+                const src = ((el.getAttribute('src') || '') + ' ' + (el.src || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
+                if (!/cloudflare|turnstile|challenge|cdn-cgi/.test(src)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width >= 80 && r.height >= 30) {
+                    out.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+                }
+            } catch (e) {}
+        }
+        let all = [];
+        try { all = root.querySelectorAll('*'); } catch (e) { return; }
+        for (const el of all) {
+            try { if (el.shadowRoot) scan(el.shadowRoot); } catch (e) {}
+        }
+    };
+    scan(document);
+    return out;
+})()
+"""
 
 async def _cf_present(page):
     """Блокировка активна по признакам страницы-челленджа, а не по любому iframe Turnstile.
@@ -684,6 +828,11 @@ async def _cf_present(page):
             return False
         if "/cdn-cgi/challenge-platform" in page.url or "#challenge-stage" in page.url:
             return True
+        body_text = (await _page_body_text(page)).lower()
+        if any(x in body_text for x in CF_PASS_MARKERS):
+            return False
+        if any(x in body_text for x in BODY_MARKERS):
+            return True
         # Заголовок не челленджевый и не пустой — страница уже настоящая
         if title.strip():
             return False
@@ -695,7 +844,7 @@ async def _cf_present(page):
 
 async def _cf_describe(page):
     """Диагностика: что именно видим на странице блокировки."""
-    info = {"title": "?", "iframes": [], "checkbox": False, "blocked": False, "challenge_stage": False}
+    info = {"title": "?", "iframes": [], "checkbox": False, "blocked": False, "challenge_stage": False, "body_challenge": False, "pass_marker": False}
     try:
         info["title"] = await asyncio.wait_for(page.title(), timeout=3)
     except Exception:
@@ -703,39 +852,74 @@ async def _cf_describe(page):
     low = info["title"].lower()
     info["blocked"] = any(x in low for x in ("you have been blocked", "access denied", "доступ ограничен"))
     try:
+        body = (await _page_body_text(page)).lower()
+    except Exception:
+        body = ""
+    info["pass_marker"] = any(x in body for x in CF_PASS_MARKERS)
+    info["body_challenge"] = (not info["pass_marker"]) and any(x in body for x in BODY_MARKERS)
+    try:
         info["challenge_stage"] = await asyncio.wait_for(page.locator('#challenge-stage').count(), timeout=2) > 0
     except Exception:
         pass
     try:
-        frames = page.locator('iframe')
-        n = await asyncio.wait_for(frames.count(), timeout=3)
-        for i in range(min(n, 12)):
-            try:
-                src = await asyncio.wait_for(frames.nth(i).get_attribute("src"), timeout=1)
-            except Exception:
-                src = None
-            if not src:
-                continue
-            if any(k in src.lower() for k in ("challenge", "turnstile", "cloudflare", "cdn-cgi")):
-                try:
-                    box = await asyncio.wait_for(frames.nth(i).bounding_box(), timeout=1)
-                except Exception:
-                    box = None
-                info["iframes"].append({
-                    "src": src[:90],
-                    "size": f"{int(box['width'])}x{int(box['height'])}" if box else "hidden"
-                })
+        info["token"] = int(await asyncio.wait_for(page.evaluate(TOKEN_JS), timeout=1) or 0)
     except Exception:
         pass
+    try:
+        items = await _widget_frames(page)
+    except Exception:
+        items = []
+    for it in items:
+        box = it["box"]
+        info["iframes"].append({
+            "src": (it["url"] or "about:blank")[:90],
+            "size": f"{int(box['width'])}x{int(box['height'])}" if box else "hidden",
+            "text": (it["text"] or "").replace("\n", " ")[:50],
+        })
     return info
+
+WIDGET_CONTAINER_JS = """
+(() => {
+    const input = document.querySelector('input[name="cf-turnstile-response"]');
+    if (!input) return null;
+    let el = input.parentElement;
+    for (let i = 0; i < 8 && el; i++) {
+        const r = el.getBoundingClientRect();
+        if (r.width >= 120 && r.width <= 520 && r.height >= 30 && r.height <= 420) {
+            return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }
+        el = el.parentElement;
+    }
+    return null;
+})()
+"""
+
+TOKEN_JS = """
+(() => {
+    const el = document.querySelector('input[name="cf-turnstile-response"]');
+    return el && el.value ? el.value.length : 0;
+})()
+"""
+
+async def _container_widget_box(page):
+    try:
+        raw = await asyncio.wait_for(page.evaluate(WIDGET_CONTAINER_JS), timeout=2)
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    box = {"x": raw["x"], "y": raw["y"], "width": raw["width"], "height": raw["height"]}
+    if box["width"] >= 120 and 30 <= box["height"] <= 400:
+        return box
+    return None
 
 async def _find_turnstile_box(page):
     """Координаты видимого iframe Turnstile в главном документе."""
     frames = page.locator('iframe[src*="challenges.cloudflare.com"], iframe[src*="challenge-platform"]')
     try:
-        count = await asyncio.wait_for(frames.count(), timeout=3)
+        count = await asyncio.wait_for(frames.count(), timeout=2)
     except Exception:
-        return None
+        count = 0
     for i in range(min(count, 8)):
         try:
             box = await asyncio.wait_for(frames.nth(i).bounding_box(), timeout=1.5)
@@ -743,14 +927,36 @@ async def _find_turnstile_box(page):
             continue
         if box and box["width"] >= 90 and 35 <= box["height"] <= 260:
             return box
-    return None
+    try:
+        raw = await asyncio.wait_for(page.evaluate(PAGE_IFRAME_JS), timeout=2)
+    except Exception:
+        raw = None
+    if isinstance(raw, list) and raw:
+        raw.sort(key=lambda it: it["w"] * it["h"])
+        it = raw[0]
+        return {"x": it["x"], "y": it["y"], "width": it["w"], "height": it["h"]}
+    try:
+        items = await _widget_frames(page)
+    except Exception:
+        items = []
+    picked = _pick_widget(items)
+    if picked and picked["box"] and picked["box"]["width"] >= 90:
+        return picked["box"]
+    return await _container_widget_box(page)
+
+async def _human_click(page, x, y):
+    await asyncio.wait_for(page.mouse.move(x, y, steps=8), timeout=3)
+    await asyncio.sleep(0.15)
+    await asyncio.wait_for(page.mouse.click(x, y), timeout=3)
 
 async def _click_turnstile_in_frames(page):
-    """Клик по видимому чекбоксу внутри фрейма капчи. Только видимые элементы, короткий таймаут."""
-    for frame in page.frames:
-        furl = (frame.url or "").lower()
-        if not any(x in furl for x in ("challenges.cloudflare.com", "challenge-platform", "turnstile", "cdn-cgi")):
-            continue
+    """Клик по виджету внутри iframe капчи: селекторы, затем shadow DOM, затем координаты."""
+    try:
+        items = await _widget_frames(page)
+    except Exception:
+        items = []
+    for it in items:
+        frame = it["frame"]
         for sel in TURNSTILE_SELECTORS:
             try:
                 loc = frame.locator(sel)
@@ -760,11 +966,43 @@ async def _click_turnstile_in_frames(page):
                 target = loc.first
                 if not await asyncio.wait_for(target.is_visible(), timeout=1.5):
                     continue
-                await asyncio.wait_for(target.click(timeout=1200), timeout=3)
-                log.info(f"🛡 [CF] Клик по видимому чекбоксу '{sel}'.")
+                await asyncio.wait_for(target.click(timeout=1500), timeout=4)
+                log.info(f"🛡 [CF] Клик по чекбоксу '{sel}' внутри iframe виджета.")
                 return True
             except Exception:
                 continue
+        point = None
+        try:
+            point = await asyncio.wait_for(frame.evaluate(WIDGET_CLICK_JS), timeout=2)
+        except Exception:
+            point = None
+        if point:
+            try:
+                px = point["x"] - point.get("bx", 0)
+                py = point["y"] - point.get("by", 0)
+                await asyncio.wait_for(
+                    frame.locator('body').click(position={"x": max(1, px), "y": max(1, py)}, timeout=2000),
+                    timeout=5,
+                )
+                log.info(f"🛡 [CF] Клик по <{point['tag']}> внутри iframe виджета.")
+                return True
+            except Exception:
+                if it.get("box"):
+                    try:
+                        box = it["box"]
+                        await _human_click(page, box["x"] + point["x"], box["y"] + point["y"])
+                        log.info(f"🛡 [CF] Клик по координатам внутри iframe виджета ({int(box['x'] + point['x'])},{int(box['y'] + point['y'])}).")
+                        return True
+                    except Exception:
+                        pass
+        if it.get("box"):
+            try:
+                box = it["box"]
+                await _human_click(page, box["x"] + min(30, box["width"] * 0.15), box["y"] + box["height"] / 2)
+                log.info("🛡 [CF] Клик по левой части iframe виджета.")
+                return True
+            except Exception:
+                pass
     return False
 
 async def _bypass_cloudflare(page):
@@ -789,31 +1027,38 @@ async def _bypass_cloudflare(page):
             log.error("⛔ [CF] Это не челлендж, а блокировка IP. Клики не помогут — нужен прокси или другой IP.")
             return False
 
-        has_widget = bool(desc["iframes"]) or desc["challenge_stage"]
+        box = None
+        try:
+            box = await _find_turnstile_box(page)
+        except Exception:
+            box = None
+        with state_lock:
+            METRICS["cf_last_state"] = dict(desc, box=box)
+
+        has_widget = bool(desc["iframes"]) or desc["challenge_stage"] or bool(box)
         if has_widget and not saw_widget:
             saw_widget = True
-            log.info(f"🛡 [CF] Виджет найден: iframes={desc['iframes']} stage={desc['challenge_stage']}")
+            log.info(
+                f"🛡 [CF] Виджет найден: iframes={desc['iframes']} stage={desc['challenge_stage']} "
+                f"box={'да' if box else 'нет'} token={desc.get('token', 0)}"
+            )
         elif not has_widget and attempt == 1:
             log.info(
                 f"🛡 [CF] Виджета нет — managed-challenge, ждём авто-прожатия до {CF_BUDGET} с. "
                 f"title={desc['title'][:60]!r}"
             )
 
-        if has_widget:
+        if has_widget and (attempt <= 3 or attempt % 4 == 0):
             clicked = await _click_turnstile_in_frames(page)
-            if not clicked:
-                box = await _find_turnstile_box(page)
-                if box:
-                    try:
-                        x = box["x"] + 30
-                        y = box["y"] + (box["height"] / 2)
-                        await asyncio.wait_for(page.mouse.move(x, y, steps=8), timeout=3)
-                        await asyncio.sleep(0.2)
-                        await asyncio.wait_for(page.mouse.click(x, y), timeout=3)
-                        clicked = True
-                        log.info("🛡 [CF] Координатный клик по iframe капчи.")
-                    except Exception:
-                        pass
+            if not clicked and box:
+                try:
+                    x = box["x"] + min(30, box["width"] * 0.2)
+                    y = box["y"] + (box["height"] / 2)
+                    await _human_click(page, x, y)
+                    clicked = True
+                    log.info(f"🛡 [CF] Координатный клик по виджету ({int(x)},{int(y)}).")
+                except Exception:
+                    pass
             if clicked:
                 await asyncio.sleep(2.5)
 
@@ -1086,9 +1331,16 @@ async def session_loop(page):
                 with state_lock:
                     METRICS["page_title"] = title
                 low = title.lower()
-                if any(x in low for x in CF_TITLE_MARKERS):
-                    with state_lock:
-                        ws_live = METRICS.get("ws_connected")
+                with state_lock:
+                    ws_live = METRICS.get("ws_connected")
+                title_challenge = any(x in low for x in CF_TITLE_MARKERS)
+                body_challenge = False
+                if not title_challenge and not ws_live:
+                    try:
+                        body_challenge = await _page_body_challenge(page)
+                    except Exception:
+                        body_challenge = False
+                if title_challenge or body_challenge:
                     if ws_live:
                         # Игра уже шлёт данные, а титул завис от челленджа — не трогаем страницу
                         with state_lock:
@@ -1096,6 +1348,8 @@ async def session_loop(page):
                         continue
                     with state_lock:
                         METRICS["cf_detected"] = True
+                    if body_challenge and not title_challenge:
+                        log.info(f"🛡 [CF] Челлендж по тексту страницы (title={title[:60]!r}).")
                     if await bypass_cloudflare(page):
                         load_time = time.time()
                         with state_lock:
